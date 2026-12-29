@@ -10,7 +10,7 @@ Snowflake, Oracle). `java-r2dbc` supports PostgreSQL, MySQL, MariaDB, and SQLite
 page use PostgreSQL.
 
 Generated files carry a provenance header as their first line, e.g.
-`// scythe:provenance v=0.18.2 backend=java-jdbc engine=postgresql schema=sch1:... queries=q1:...`
+`// scythe:provenance v=0.23.0 backend=java-jdbc engine=postgresql schema=sch1:... queries=q1:...`
 (`integration_tests/java-jdbc/src/main/java/generated/Queries.java:1`).
 
 ## Field naming: `field_case`
@@ -91,10 +91,10 @@ public record GetUserRow(
 }
 ```
 
-### `:one` -- returns `@Nullable T`, null on no rows
+### `:one` -- returns `T`, throws on no rows
 
 ```java
-public static @Nullable GetUserRow getUser(Connection conn, int id) throws SQLException {
+public static GetUserRow getUser(Connection conn, int id) throws SQLException {
     try (var ps = conn.prepareStatement(
             "SELECT id, name, email, created_at FROM users WHERE id = ?")) {
         ps.setInt(1, id);
@@ -102,7 +102,7 @@ public static @Nullable GetUserRow getUser(Connection conn, int id) throws SQLEx
             if (rs.next()) {
                 return GetUserRow.fromResultSet(rs);
             }
-            return null;
+            throw new java.util.NoSuchElementException("getUser: no rows returned");
         }
     }
 }

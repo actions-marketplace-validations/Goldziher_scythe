@@ -9,7 +9,7 @@
 -- one or more target languages, and a column name that collides with a
 -- name scythe itself might synthesize. This schema exists only to give the
 -- compile gate (scripts/check-generated-backends.py) something with teeth.
--- It is never migrated into the live database used by the `task test:*`
+-- It is never migrated into the live database used by the `mise run test:*`
 -- integration tests, and no `scythe.toml` under integration_tests/ other
 -- than the ones the gate writes into a scratch copy points at it.
 --
@@ -88,4 +88,36 @@ CREATE TABLE "torture_widgets" (
     external_id UUID NOT NULL DEFAULT gen_random_uuid(),
     status torture_status NOT NULL DEFAULT 'active',
     scheduled_at TIMESTAMP NOT NULL DEFAULT NOW() -- naive-datetime column (issue #192)
+);
+
+-- A quoted, mixed-case enum type whose labels carry quotes and a backslash: a
+-- cast must quote the type name, and every backend must escape the labels.
+CREATE TYPE "TortureColor" AS ENUM ('red', 'it''s', 'back\slash', 'say "hi"');
+
+-- List parameters. The gate generates with array_elements = "nullable", so each
+-- one below takes NULL elements (issue #438).
+CREATE TABLE torture_lists (
+    id SERIAL PRIMARY KEY,
+    color "TortureColor" NOT NULL DEFAULT 'red',
+    colors "TortureColor"[],
+    moods torture_status[],
+    addresses torture_address[],
+    blobs BYTEA[],
+    ints INT[],
+    bigints BIGINT[],
+    floats DOUBLE PRECISION[],
+    flags BOOLEAN[],
+    words TEXT[],
+    ids UUID[],
+    amounts NUMERIC[],
+    days DATE[],
+    times TIMESTAMP[],
+    instants TIMESTAMPTZ[],
+    matrix INT[][],
+    docs JSONB[],
+    spans INTERVAL[],
+    hosts INET[],
+    span INTERVAL,
+    doc JSONB,
+    host INET
 );

@@ -9,7 +9,7 @@ const { writeAtomic } = require("./atomic");
 
 /**
  * Finds the archive entry whose basename matches `binaryName`. The archive
- * also contains LICENSE/README (goreleaser default), so callers must not
+ * also contains LICENSE/README (release archive default), so callers must not
  * assume a fixed path -- search by basename instead.
  *
  * @param {string[]} entryNames - archive-relative paths (may use `/` separators).
@@ -39,16 +39,10 @@ function findBinaryEntry(entryNames, binaryName) {
  */
 async function extractTarGz(buffer, binaryName, destPath, mode) {
   const tar = require("tar");
-  const { Readable } = require("node:stream");
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "scythe-cli-"));
   try {
     const entries = [];
-    await new Promise((resolve, reject) => {
-      Readable.from(buffer)
-        .pipe(tar.x({ cwd: tmpDir, onentry: (entry) => entries.push(entry.path) }))
-        .on("finish", resolve)
-        .on("error", reject);
-    });
+    await tar.x({ input: buffer, cwd: tmpDir, onEntry: (entry) => entries.push(entry.path) });
 
     const entryName = findBinaryEntry(entries, binaryName);
     const extractedPath = path.join(tmpDir, entryName);
@@ -93,7 +87,7 @@ async function extractZip(buffer, binaryName, destPath, mode) {
               readStream.pipe(out);
               out.on("finish", () => {
                 zipfile.close();
-                resolve(undefined);
+                resolve();
               });
               out.on("error", reject);
             });

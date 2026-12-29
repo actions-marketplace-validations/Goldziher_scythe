@@ -1609,9 +1609,9 @@ fn test_nullable_enum() {
                     );
                     let actual = generated.query_fn.clone().unwrap_or_default();
                     assert!(
-                        normalize_whitespace(&actual).contains(&normalize_whitespace("pub async fn get_user_status_nullable(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusNullableRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusNullableRow, \"SELECT id, status AS \\\"status: Option<UserStatus>\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}")),
+                        normalize_whitespace(&actual).contains(&normalize_whitespace("pub async fn get_user_status_nullable(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusNullableRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusNullableRow, \"SELECT id, status AS \\\"status?: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}")),
                         "backend {} query_fn mismatch for {}\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
-                        backend_name, "nullable_enum", "pub async fn get_user_status_nullable(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusNullableRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusNullableRow, \"SELECT id, status AS \\\"status: Option<UserStatus>\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}", actual
+                        backend_name, "nullable_enum", "pub async fn get_user_status_nullable(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusNullableRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusNullableRow, \"SELECT id, status AS \\\"status?: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}", actual
                     );
                     let actual = generated.enum_def.clone().unwrap_or_default();
                     assert!(
@@ -1799,9 +1799,9 @@ fn test_select_enum_column() {
                     );
                     let actual = generated.query_fn.clone().unwrap_or_default();
                     assert!(
-                        normalize_whitespace(&actual).contains(&normalize_whitespace("pub async fn get_user_status(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusRow, \"SELECT id, status AS \\\"status: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}")),
+                        normalize_whitespace(&actual).contains(&normalize_whitespace("pub async fn get_user_status(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusRow, \"SELECT id, status AS \\\"status!: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}")),
                         "backend {} query_fn mismatch for {}\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
-                        backend_name, "select_enum_column", "pub async fn get_user_status(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusRow, \"SELECT id, status AS \\\"status: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}", actual
+                        backend_name, "select_enum_column", "pub async fn get_user_status(pool: &sqlx::PgPool) -> Result<Vec<GetUserStatusRow>, sqlx::Error> {\n    sqlx::query_as!(GetUserStatusRow, \"SELECT id, status AS \\\"status!: UserStatus\\\" FROM users\")\n        .fetch_all(pool)\n        .await\n}", actual
                     );
                     let actual = generated.enum_def.clone().unwrap_or_default();
                     assert!(

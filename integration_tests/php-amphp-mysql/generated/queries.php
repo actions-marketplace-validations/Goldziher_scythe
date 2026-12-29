@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.18.2 backend=php-amphp engine=mysql schema=sch2:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=php-amphp engine=mysql schema=sch3:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -250,11 +250,11 @@ final class Queries {
 
     /**
      * @param \Amp\Sql\SqlExecutor $pool
-     * @param string $email
+     * @param ?string $email
      * @param int $id
      * @return void
      */
-    public static function updateUserEmail(\Amp\Sql\SqlExecutor $pool, string $email, int $id): void {
+    public static function updateUserEmail(\Amp\Sql\SqlExecutor $pool, ?string $email, int $id): void {
         $result = $pool->prepare('UPDATE users SET email = ? WHERE id = ?')->execute([$email, $id]);
     }
 

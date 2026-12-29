@@ -1,0 +1,21 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    bigdecimal (4.1.4)
+    ruby-oci8 (2.2.14)
+
+PLATFORMS
+  arm64-darwin-25
+  ruby
+  x86_64-linux
+
+DEPENDENCIES
+  bigdecimal
+  ruby-oci8
+
+CHECKSUMS
+  bigdecimal (4.1.4) sha256=786b23cdc1f7d300c68400d618781cf8c812a5eceb657e7792774569a8cae593
+  ruby-oci8 (2.2.14) sha256=6c8190ff649c021403c3ed31e3129f27a0886ffd1d585d7425675ba6b9d646f8
+
+BUNDLED WITH
+  4.0.20

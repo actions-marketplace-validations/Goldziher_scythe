@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-node-sqlite engine=sqlite schema=sch2:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-node-sqlite engine=sqlite schema=sch3:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
 import type { DatabaseSync } from "node:sqlite";
 
 
@@ -104,7 +104,7 @@ export function createUser(
 /** Execute a query returning no rows. */
 export function updateUserEmail(
 	db: DatabaseSync,
-	email: string,
+	email: string | null,
 	id: number,
 ): void {
 	const stmt = db.prepare(`UPDATE users SET email = ? WHERE id = ?`);

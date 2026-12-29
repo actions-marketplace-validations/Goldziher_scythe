@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-snowflake engine=snowflake schema=sch2:c91500313602fb46 queries=q1:4bc3d50da85e2742 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-snowflake engine=snowflake schema=sch3:c91500313602fb46 queries=q1:4bc3d50da85e2742 options=opt1:cbf29ce484222325
 import type { Binds, Connection } from "snowflake-sdk";
 
 function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
@@ -141,7 +141,7 @@ export async function createUser(
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	conn: Connection,
-	email: string,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	await new Promise<void>((resolve, reject) => {

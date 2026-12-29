@@ -8,14 +8,18 @@ use scythe_backend::naming::{
 
 use scythe_backend::types::resolve_type;
 
-use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
-use crate::backends::jvm_common;
+use crate::backends::jvm_common::{self, box_primitive, is_java_primitive, java_array_element_type};
+use crate::backends::list_params;
+
+/// The Java collection type array parameters are declared with.
+const PARAM_LIST_TYPE: &str = "List";
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-jdbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-jdbc.mysql.toml");
@@ -56,21 +60,6 @@ impl JavaJdbcBackend {
             manifest,
             engine: engine.to_string(),
         })
-    }
-}
-
-/// Convert a Java primitive type to its boxed equivalent for nullable usage.
-fn box_primitive(java_type: &str) -> &str {
-    match java_type {
-        "boolean" => "Boolean",
-        "byte" => "Byte",
-        "short" => "Short",
-        "int" => "Integer",
-        "long" => "Long",
-        "float" => "Float",
-        "double" => "Double",
-        "char" => "Character",
-        _ => java_type,
     }
 }
 
@@ -187,17 +176,47 @@ fn ps_bind_param(param: &ResolvedParam, index: usize, engine: &str) -> String {
     ps_bind_param_for(param, index, engine, &param.field_name)
 }
 
+/// Whether `engine` binds a list as the text of a PostgreSQL array.
+fn binds_pg_arrays(engine: &str) -> bool {
+    matches!(engine, "postgresql" | "postgres" | "pg")
+}
+
+/// The function `toPgArray` applies to each element of a list to get its text.
+fn pg_array_element_text(element: &str) -> &'static str {
+    if element.starts_with("enum::") {
+        "v -> v.getValue()"
+    } else if element.starts_with("composite::") {
+        "v -> v.toPgText()"
+    } else if element == "bytes" {
+        r#"v -> "\\x" + java.util.HexFormat.of().formatHex(v)"#
+    } else {
+        "v -> v"
+    }
+}
+
 fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver: &str) -> String {
-    if param.neutral_type.starts_with("enum::") {
-        if engine == "postgresql" {
-            format!(
-                "ps.setObject({}, {}.getValue(), java.sql.Types.OTHER);",
-                index + 1,
-                receiver
-            )
+    if binds_pg_arrays(engine)
+        && let Some(element) = list_params::element_type(&param.neutral_type)
+    {
+        format!(
+            "ps.setObject({}, toPgArray({}, {}), java.sql.Types.OTHER);",
+            index + 1,
+            receiver,
+            pg_array_element_text(element)
+        )
+    } else if param.neutral_type.starts_with("enum::") {
+        let value = if param.nullable {
+            format!("{receiver} == null ? null : {receiver}.getValue()")
         } else {
-            format!("ps.setString({}, {}.getValue());", index + 1, receiver)
+            format!("{receiver}.getValue()")
+        };
+        if engine == "postgresql" {
+            format!("ps.setObject({}, {value}, java.sql.Types.OTHER);", index + 1)
+        } else {
+            format!("ps.setString({}, {value});", index + 1)
         }
+    } else if binds_pg_arrays(engine) && jvm_common::binds_as_untyped_text(&param.neutral_type) {
+        format!("ps.setObject({}, {receiver}, java.sql.Types.OTHER);", index + 1)
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!(
             "ps.setString({}, {} == null ? null : {}.toPgText());",
@@ -209,22 +228,6 @@ fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver
         let setter = ps_setter(&param.lang_type);
         format!("ps.{}({}, {});", setter, index + 1, receiver)
     }
-}
-
-/// The boxed Java element type for an array column's `List<{T}>`, derived
-/// from the element's own neutral type through the manifest's ordinary
-/// scalar/enum/composite resolution.
-///
-/// Deliberately not `col.lang_type`/`col.full_type`: those come from the
-/// manifest's `array` container pattern substituting `{T}` with whatever
-/// `[types.scalars]` spells the element as, which for Java is deliberately
-/// unboxed (`int32` -> `int`) because that is the right spelling for a plain
-/// field. `List<int>` is not legal Java, so the element is re-resolved here
-/// and boxed exactly like a nullable primitive *field* already is.
-fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    resolve_type(element_neutral, manifest, false)
-        .map(|t| box_primitive(&t).to_string())
-        .unwrap_or_else(|_| "Object".to_string())
 }
 
 /// Build the `List<T>` expression that turns a `java.sql.Array` (already
@@ -434,35 +437,6 @@ fn java_field_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
     }
 }
 
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam) -> String {
-    if param.nullable {
-        box_primitive(&param.lang_type).to_string()
-    } else {
-        param.full_type.clone()
-    }
-}
-
-/// Check whether a Java type is a primitive (not a reference type).
-fn is_java_primitive(java_type: &str) -> bool {
-    matches!(
-        java_type,
-        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
-    )
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam) -> String {
-    let param_type = java_param_type(param);
-    if param.nullable {
-        format!("@Nullable {} {}", param_type, param.field_name)
-    } else if !is_java_primitive(&param.lang_type) {
-        format!("@Nonnull {} {}", param_type, param.field_name)
-    } else {
-        format!("{} {}", param_type, param.field_name)
-    }
-}
-
 /// Whether a column's value is produced by [`write_jdbc_nullable_preamble`]
 /// into a local named after the field, rather than read inline.
 ///
@@ -632,6 +606,22 @@ impl CodegenBackend for JavaJdbcBackend {
         Ok(())
     }
 
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        if !binds_pg_arrays(&self.engine) {
+            return Ok(Vec::new());
+        }
+        Ok(list_params::support_def(
+            params,
+            "toPgArray",
+            list_params::JAVA_PG_ARRAY_HELPER,
+        ))
+    }
+
     fn supported_engines(&self) -> &[&str] {
         &[
             "postgresql",
@@ -716,13 +706,13 @@ impl CodegenBackend for JavaJdbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {
@@ -730,7 +720,11 @@ impl CodegenBackend for JavaJdbcBackend {
         };
         let sql = crate::sql_literal::escape_java_string(&rewritten_sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let mut out = String::new();
@@ -885,7 +879,13 @@ impl CodegenBackend for JavaJdbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p), p.field_name))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                jvm_common::java_param_type(p, &self.manifest, PARAM_LIST_TYPE),
+                                p.field_name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -921,7 +921,7 @@ impl CodegenBackend for JavaJdbcBackend {
                         out,
                         "public static void {}(Connection conn, List<{}> items) throws SQLException {{",
                         batch_fn_name,
-                        java_param_type(param)
+                        jvm_common::java_param_type(param, &self.manifest, PARAM_LIST_TYPE)
                     );
                     let _ = writeln!(out, "    conn.setAutoCommit(false);");
                     let _ = writeln!(out, "    try (var ps = conn.prepareStatement(\"{}\")) {{", sql);
@@ -977,6 +977,7 @@ impl CodegenBackend for JavaJdbcBackend {
         let _ = writeln!(out, "public enum {} {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_java_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }
@@ -1025,11 +1026,7 @@ impl CodegenBackend for JavaJdbcBackend {
         let field_types: Vec<String> = composite
             .fields
             .iter()
-            .map(|f| {
-                resolve_type(&f.neutral_type, &self.manifest, f.nullable)
-                    .map(|t| t.into_owned())
-                    .unwrap_or_else(|_| "Object".to_string())
-            })
+            .map(|field| jvm_common::java_composite_field_type(field, &self.manifest))
             .collect();
         let base_field_types: Vec<String> = composite
             .fields
@@ -1183,13 +1180,13 @@ impl CodegenBackend for JavaJdbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {
@@ -1197,7 +1194,11 @@ impl CodegenBackend for JavaJdbcBackend {
         };
         let sql = crate::sql_literal::escape_java_string(&rewritten_sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let key_col = parent_columns
@@ -1277,11 +1278,10 @@ impl CodegenBackend for JavaJdbcBackend {
 
 #[cfg(test)]
 mod tests {
+    use crate::backends::test_support::id_param;
     use std::collections::HashMap;
 
-    use scythe_core::analyzer::{
-        AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig,
-    };
+    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
     use super::JavaJdbcBackend;
@@ -1539,13 +1539,7 @@ mod tests {
             // combination the real pipeline never produces and panics
             // `resolved_param_for_position` (#149's occurrence-based bind
             // lookup has no position to resolve `$1` against).
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1650,7 +1644,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

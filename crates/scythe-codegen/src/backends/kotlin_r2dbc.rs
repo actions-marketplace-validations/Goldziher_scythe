@@ -7,6 +7,7 @@ use scythe_backend::naming::{
 };
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -14,6 +15,7 @@ use scythe_core::parser::QueryCommand;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/kotlin-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/kotlin-r2dbc.mysql.toml");
@@ -249,6 +251,18 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
         );
     }
     if let Some(element) = jvm_common::array_element_neutral_type(&col.neutral_type) {
+        // ~keep A two-dimensional column: the driver has no class for an array of lists.
+        let element = scythe_core::analyzer::strip_nullable(element).unwrap_or(element);
+        if let Some(inner) = jvm_common::array_element_neutral_type(element) {
+            let inner = scythe_core::analyzer::strip_nullable(inner).unwrap_or(inner);
+            let inner_type = resolve_type(inner, manifest, false)
+                .map(|t| t.into_owned())
+                .unwrap_or_else(|_| "Any".to_string());
+            return format!(
+                "row.get(\"{}\", Array<Array<{inner_type}>>::class.java).map {{ it.toList() }}",
+                col.name
+            );
+        }
         let element_type = resolve_type(element, manifest, false)
             .map(|t| t.into_owned())
             .unwrap_or_else(|_| "Any".to_string());
@@ -258,10 +272,12 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
         );
     }
     if col.neutral_type.starts_with("enum::") {
-        return format!(
-            "{}.fromValue(row.get(\"{}\", String::class.java))",
-            col.lang_type, col.name
-        );
+        let get = format!("row.get(\"{}\", String::class.java)", col.name);
+        return if col.nullable {
+            format!("{get}?.let {{ {}.fromValue(it) }}", col.lang_type)
+        } else {
+            format!("{}.fromValue({get})", col.lang_type)
+        };
     }
     let class = r2dbc_row_class(&col.lang_type);
     format!("row.get(\"{}\", {})", col.name, class)
@@ -282,7 +298,9 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
 /// loop variable (`item`, or `item.fieldName` off a generated batch-params data class) instead of
 /// a parameter field.
 fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        r2dbc_array_expr(receiver, element, param)
+    } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}.value")
     } else if param.neutral_type.starts_with("composite::") {
         format!("{receiver}.toPgText()")
@@ -291,10 +309,51 @@ fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
     }
 }
 
+/// The array an R2DBC driver binds for a list: it has no codec for `List`.
+fn r2dbc_array_expr(receiver: &str, element: &str, param: &ResolvedParam) -> String {
+    let call = if param.nullable { "?." } else { "." };
+    let nullable_elements = list_params::elements_nullable(&param.neutral_type);
+    let convert = if element.starts_with("enum::") {
+        Some(if nullable_elements { "it?.value" } else { "it.value" })
+    } else if element.starts_with("composite::") {
+        Some(if nullable_elements {
+            "it?.toPgText()"
+        } else {
+            "it.toPgText()"
+        })
+    } else if element == "bytes" {
+        Some(if nullable_elements {
+            r#"it?.let { bytes -> "\\x" + bytes.joinToString("") { byte -> "%02x".format(byte) } }"#
+        } else {
+            r#""\\x" + it.joinToString("") { byte -> "%02x".format(byte) }"#
+        })
+    } else {
+        None
+    };
+    match convert {
+        Some(convert) => format!("{receiver}{call}map {{ {convert} }}{call}toTypedArray()"),
+        None => format!("{receiver}{call}toTypedArray()"),
+    }
+}
+
 /// ~keep The `Class<*>` literal to hand `bindNull(index, Class<*>)` for a nullable, non-enum
 /// `param`. Same boxing rule `r2dbc_row_class` already applies to a read result --
 /// `Statement.bindNull` is generic the same way `Row.get` is.
 fn r2dbc_bind_null_class(param: &ResolvedParam) -> String {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        if element.starts_with("enum::") || element.starts_with("composite::") || element == "bytes" {
+            return "Array<String>::class.java".to_string();
+        }
+        // ~keep `Array<Int>::class.java` is `Integer[].class`, the boxed array the driver binds.
+        let element = param.lang_type.trim_end_matches('?');
+        let element = element
+            .find('<')
+            .map_or(element, |open| &element[open + 1..element.len() - 1]);
+        return format!(
+            "Array<{}>::class.java",
+            jvm_common::erase_generics(element.trim_end_matches('?'))
+        );
+    }
     if param.neutral_type.starts_with("composite::") {
         return "String::class.java".to_string();
     }
@@ -324,8 +383,8 @@ stmt.bind(index, value)\n    }\n}";
 /// field, unread" into a helper and still have it type-check. It gets its own inline `if`/`else`
 /// instead: Kotlin smart-casts `field` to non-null inside the `else` branch, so `field.value`
 /// there needs no extra operator.
-fn write_r2dbc_bind(out: &mut String, indent: &str, index: usize, param: &ResolvedParam) {
-    write_r2dbc_bind_for(out, indent, index, param, &param.field_name);
+fn write_r2dbc_bind(out: &mut String, indent: &str, index: usize, param: &ResolvedParam, is_pg: bool) {
+    write_r2dbc_bind_for(out, indent, index, param, &param.field_name, is_pg);
 }
 
 /// ~keep Same as [`write_r2dbc_bind`], generalized to an arbitrary `receiver` expression -- see
@@ -334,7 +393,21 @@ fn write_r2dbc_bind(out: &mut String, indent: &str, index: usize, param: &Resolv
 /// every bind site (ordinary and batch) shares one null/enum-aware code path. The receiver is
 /// always a `val` (a loop variable or a data-class property read off one), so Kotlin's smart cast
 /// still applies to it inside the `else` branch below exactly as it does for `param.field_name`.
-fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &ResolvedParam, receiver: &str) {
+fn write_r2dbc_bind_for(
+    out: &mut String,
+    indent: &str,
+    index: usize,
+    param: &ResolvedParam,
+    receiver: &str,
+    is_pg: bool,
+) {
+    if is_pg && jvm_common::binds_untyped(&param.neutral_type) {
+        let _ = writeln!(
+            out,
+            "{indent}stmt.bind({index}, io.r2dbc.spi.Parameters.`in`(io.r2dbc.postgresql.codec.PostgresqlObjectId.UNSPECIFIED, {receiver}))"
+        );
+        return;
+    }
     let expr = r2dbc_bind_expr_for(receiver, param);
     if !param.nullable {
         let _ = writeln!(out, "{indent}stmt.bind({index}, {expr})");
@@ -350,35 +423,6 @@ fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &Re
         let class = r2dbc_bind_null_class(param);
         let _ = writeln!(out, "{indent}bindNullable(stmt, {index}, {expr}, {class})");
     }
-}
-
-/// ~keep Append explicit casts to PostgreSQL placeholders for typed string parameters.
-///
-/// R2DBC is stricter than JDBC here. A JDBC `setObject` sends the value untyped and lets the
-/// server infer it, so `WHERE status = $1` against a `user_status` column just works. The
-/// r2dbc-postgresql driver instead sends a *typed* parameter, and since the bind expression is
-/// the enum's SQL spelling (a String -- see `r2dbc_bind_expr_for`), the server receives
-/// `character varying` and refuses: "column \"status\" is of type user_status but expression is
-/// of type character varying", or "operator does not exist: user_status = character varying" in
-/// a predicate. Casting at the placeholder keeps the generated code self-sufficient -- the
-/// alternative, registering an `EnumCodec` on the ConnectionFactory, would push the requirement
-/// onto every caller and silently break the ones who did not.
-///
-/// Only for PostgreSQL: MySQL enums are already strings on the wire.
-fn add_pg_enum_casts(
-    sql: &str,
-    analyzed_params: &[scythe_core::analyzer::AnalyzedParam],
-    params: &[ResolvedParam],
-    is_pg: bool,
-) -> String {
-    if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
-    {
-        return sql.to_string();
-    }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
 }
 
 impl CodegenBackend for KotlinR2dbcBackend {
@@ -419,6 +463,10 @@ impl CodegenBackend for KotlinR2dbcBackend {
 
     fn supported_engines(&self) -> &[&str] {
         &["postgresql", "mysql", "mariadb", "sqlite"]
+    }
+
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
     }
 
     fn file_header(&self) -> String {
@@ -495,17 +543,18 @@ impl CodegenBackend for KotlinR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let cleaned = jvm_common::add_pg_enum_casts(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             &analyzed.params,
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let use_multiline_params = !params.is_empty();
@@ -520,8 +569,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             // here means `write_r2dbc_bind` gets pure indentation without touching any of those
             // call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param, self.is_pg);
             }
         };
 
@@ -754,19 +803,23 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    items: List<{}>,", params_class_name);
                     }
                     let _ = writeln!(out, ") {{");
+                    let _ = writeln!(out, "    if (items.isEmpty()) return");
                     if ext {
                         let _ = writeln!(out, "    Mono.from(beginTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "        ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, &receiver, self.is_pg);
                         }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
-                        let _ = writeln!(out, "    Flux.from(stmt.execute()).then().awaitFirstOrNull()");
+                        let _ = writeln!(
+                            out,
+                            "    Flux.from(stmt.execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                        );
                         let _ = writeln!(out, "    Mono.from(commitTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "}}");
                     } else {
@@ -777,13 +830,16 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "            ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, &receiver, self.is_pg);
                         }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
-                        let _ = writeln!(out, "        Flux.from(stmt.execute()).then().awaitFirstOrNull()");
+                        let _ = writeln!(
+                            out,
+                            "        Flux.from(stmt.execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                        );
                         let _ = writeln!(out, "        Mono.from(conn.commitTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "    }} catch (e: Exception) {{");
                         let _ = writeln!(out, "        Mono.from(conn.rollbackTransaction()).awaitFirstOrNull()");
@@ -803,16 +859,22 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    items: List<{}>,", params[0].full_type);
                     }
                     let _ = writeln!(out, ") {{");
+                    let _ = writeln!(out, "    if (items.isEmpty()) return");
                     if ext {
                         let _ = writeln!(out, "    Mono.from(beginTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "        ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, "item", self.is_pg);
+                        }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
-                        let _ = writeln!(out, "    Flux.from(stmt.execute()).then().awaitFirstOrNull()");
+                        let _ = writeln!(
+                            out,
+                            "    Flux.from(stmt.execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                        );
                         let _ = writeln!(out, "    Mono.from(commitTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "}}");
                     } else {
@@ -823,10 +885,15 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "            ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, "item", self.is_pg);
+                        }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
-                        let _ = writeln!(out, "        Flux.from(stmt.execute()).then().awaitFirstOrNull()");
+                        let _ = writeln!(
+                            out,
+                            "        Flux.from(stmt.execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                        );
                         let _ = writeln!(out, "        Mono.from(conn.commitTransaction()).awaitFirstOrNull()");
                         let _ = writeln!(out, "    }} catch (e: Exception) {{");
                         let _ = writeln!(out, "        Mono.from(conn.rollbackTransaction()).awaitFirstOrNull()");
@@ -838,12 +905,15 @@ impl CodegenBackend for KotlinR2dbcBackend {
                     }
                 } else if ext {
                     let _ = writeln!(out, "suspend fun Connection.{}(count: Int) {{", batch_fn_name);
+                    let _ = writeln!(out, "    if (count <= 0) return");
                     let _ = writeln!(out, "    Mono.from(beginTransaction()).awaitFirstOrNull()");
-                    let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
-                    let _ = writeln!(out, "    repeat(count - 1) {{");
-                    let _ = writeln!(out, "        stmt.add()");
+                    // ~keep `Statement.add` saves a set of bindings, so without any it adds no execution.
+                    let _ = writeln!(out, "    repeat(count) {{");
+                    let _ = writeln!(
+                        out,
+                        "        Flux.from(createStatement(\"{sql}\").execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                    );
                     let _ = writeln!(out, "    }}");
-                    let _ = writeln!(out, "    Flux.from(stmt.execute()).then().awaitFirstOrNull()");
                     let _ = writeln!(out, "    Mono.from(commitTransaction()).awaitFirstOrNull()");
                     let _ = writeln!(out, "}}");
                 } else {
@@ -852,14 +922,16 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         "suspend fun {}(cf: ConnectionFactory, count: Int) {{",
                         batch_fn_name
                     );
+                    let _ = writeln!(out, "    if (count <= 0) return");
                     let _ = writeln!(out, "    val conn = Mono.from(cf.create()).awaitFirst()");
                     let _ = writeln!(out, "    try {{");
                     let _ = writeln!(out, "        Mono.from(conn.beginTransaction()).awaitFirstOrNull()");
-                    let _ = writeln!(out, "        val stmt = conn.createStatement(\"{sql}\")");
-                    let _ = writeln!(out, "        repeat(count - 1) {{");
-                    let _ = writeln!(out, "            stmt.add()");
+                    let _ = writeln!(out, "        repeat(count) {{");
+                    let _ = writeln!(
+                        out,
+                        "            Flux.from(conn.createStatement(\"{sql}\").execute()).concatMap {{ it.rowsUpdated }}.then().awaitFirstOrNull()"
+                    );
                     let _ = writeln!(out, "        }}");
-                    let _ = writeln!(out, "        Flux.from(stmt.execute()).then().awaitFirstOrNull()");
                     let _ = writeln!(out, "        Mono.from(conn.commitTransaction()).awaitFirstOrNull()");
                     let _ = writeln!(out, "    }} catch (e: Exception) {{");
                     let _ = writeln!(out, "        Mono.from(conn.rollbackTransaction()).awaitFirstOrNull()");
@@ -884,6 +956,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let _ = writeln!(out, "enum class {}(val value: String) {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }
@@ -1039,11 +1112,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
     ) -> Result<String, ScytheError> {
         let mut out = String::new();
 
-        let _ = writeln!(out, "data class {}(", child_struct_name);
-        for col in child_columns {
-            let _ = writeln!(out, "    val {}: {},", col.field_name, col.full_type);
-        }
-        let _ = writeln!(out, ")");
+        out.push_str(&jvm_common::kotlin_child_class(child_struct_name, child_columns));
         let _ = writeln!(out);
 
         let _ = writeln!(out, "data class {}(", parent_struct_name);
@@ -1067,17 +1136,18 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let cleaned = jvm_common::add_pg_enum_casts(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             &analyzed.params,
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let ext = self.extension_functions;
@@ -1105,8 +1175,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
                 let _ = writeln!(out, "suspend fun Connection.{}(){ret} {{", func_name);
             }
             let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "    ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "    ", *index, param, self.is_pg);
             }
         } else if use_multiline_params {
             let _ = writeln!(out, "suspend fun {}(", func_name);
@@ -1118,8 +1188,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             let _ = writeln!(out, "    val conn = Mono.from(cf.create()).awaitFirst()");
             let _ = writeln!(out, "    try {{");
             let _ = writeln!(out, "        val stmt = conn.createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "        ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "        ", *index, param, self.is_pg);
             }
         } else {
             let _ = writeln!(out, "suspend fun {}(cf: ConnectionFactory){ret} {{", func_name);
@@ -1141,7 +1211,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let _ = writeln!(out, "{stmt_indent}            )");
         let _ = writeln!(out, "{stmt_indent}        }}");
         let _ = writeln!(out, "{stmt_indent}    }}");
-        let _ = writeln!(out, "{stmt_indent}    .asFlow().toList()");
+        let _ = writeln!(out, "{stmt_indent}    .collectList().awaitFirst()");
 
         let _ = writeln!(
             out,
@@ -1185,7 +1255,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let _ = writeln!(out, "{stmt_indent}        result.add(parent)");
         let _ = writeln!(out, "{stmt_indent}    }}");
         let _ = writeln!(out, "{stmt_indent}}}");
-        let _ = writeln!(out, "{stmt_indent}result");
+        let _ = writeln!(out, "{stmt_indent}return result");
 
         if ext {
             let _ = write!(out, "}}");
@@ -1202,6 +1272,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
 
 #[cfg(test)]
 mod tests {
+    use crate::backends::test_support::id_param;
     use std::collections::HashMap;
 
     use scythe_core::analyzer::{
@@ -1312,8 +1383,8 @@ mod tests {
             "must append child; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("asFlow().toList()"),
-            "must collect rows with asFlow().toList(); got:\n{query_fn}"
+            query_fn.contains("collectList().awaitFirst()"),
+            "must collect rows with collectList().awaitFirst(); got:\n{query_fn}"
         );
     }
 
@@ -1336,7 +1407,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1451,7 +1522,7 @@ mod tests {
     fn test_write_r2dbc_bind_nullable_scalar_routes_through_bind_nullable_helper() {
         let param = make_scalar_param("name", "String", "string", true);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 0, &param);
+        write_r2dbc_bind(&mut out, "    ", 0, &param, true);
         assert_eq!(out, "    bindNullable(stmt, 0, name, String::class.java)\n");
     }
 
@@ -1459,7 +1530,7 @@ mod tests {
     fn test_write_r2dbc_bind_non_nullable_scalar_still_uses_plain_bind() {
         let param = make_scalar_param("id", "Int", "int32", false);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 1, &param);
+        write_r2dbc_bind(&mut out, "    ", 1, &param, true);
         assert_eq!(out, "    stmt.bind(1, id)\n");
     }
 
@@ -1471,7 +1542,7 @@ mod tests {
     fn test_write_r2dbc_bind_nullable_enum_checks_raw_field_before_value_access() {
         let param = make_scalar_param("status", "UserStatus", "enum::user_status", true);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 2, &param);
+        write_r2dbc_bind(&mut out, "    ", 2, &param, true);
         assert_eq!(
             out,
             "    if (status == null) {\n        \
@@ -1560,7 +1631,7 @@ mod tests {
     fn test_write_r2dbc_bind_for_batch_receiver_routes_nullable_scalar_through_bind_nullable_helper() {
         let param = make_scalar_param("notes", "String", "string", true);
         let mut out = String::new();
-        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.notes");
+        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.notes", true);
         assert_eq!(out, "    bindNullable(stmt, 0, item.notes, String::class.java)\n");
     }
 
@@ -1572,7 +1643,7 @@ mod tests {
     fn test_write_r2dbc_bind_for_batch_receiver_nullable_enum_checks_receiver_before_value_access() {
         let param = make_scalar_param("status", "UserStatus", "enum::user_status", true);
         let mut out = String::new();
-        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.status");
+        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.status", true);
         assert_eq!(
             out,
             "    if (item.status == null) {\n        \

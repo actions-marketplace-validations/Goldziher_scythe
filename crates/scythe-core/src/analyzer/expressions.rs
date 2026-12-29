@@ -1,14 +1,366 @@
-use sqlparser::ast::{self, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, UnaryOperator};
+use sqlparser::ast::{self, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, InTarget, UnaryOperator};
 
 use crate::catalog::{Function, FunctionArgumentMode, FunctionReturn};
 use crate::dialect::SqlDialect;
 
 use super::helpers::*;
-use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
+use super::non_columns::is_pseudo_column;
+use super::system_functions::system_function;
+use super::type_conversion::{
+    datatype_to_neutral, internal_value_type, is_object_identifier_type, sql_type_to_neutral,
+};
 use super::types::*;
 
+/// `make_interval(years, months, weeks, days, hours, mins, secs)`: every field
+/// is an integer except `secs`, a `double precision`.
+const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
+    (Some("years"), "int32"),
+    (Some("months"), "int32"),
+    (Some("weeks"), "int32"),
+    (Some("days"), "int32"),
+    (Some("hours"), "int32"),
+    (Some("mins"), "int32"),
+    (Some("secs"), "float64"),
+];
+
+/// The type of column `col_name` (optionally under `qualifier`) among the
+/// sources of `scope`: its type, an ambiguity marker when an unqualified name
+/// matches several sources, or `None` when no source has it. A source matches
+/// by a declared column or, failing that, by one of its implicit columns (see
+/// [`source_column`]). `fold_case` compares column names whatever their case.
+fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope, fold_case: bool) -> Option<TypeInfo> {
+    let mut matches = scope
+        .sources
+        .iter()
+        .filter(|source| match qualifier {
+            Some(qual) => source.alias == qual || source.table_name == qual,
+            None => !source.qualified_only,
+        })
+        .filter_map(|source| {
+            let col = source_column(source, col_name, fold_case)?;
+            let type_info = TypeInfo::from_scope_column(
+                col.sql_type.clone(),
+                col.neutral_type.clone(),
+                col.base_nullable,
+                &source.alias,
+                source.nullable_from_join,
+                &source.table_name,
+                col.untyped_literal,
+            )
+            .with_database_not_null(col.database_not_null);
+            let type_info = if col.declared {
+                type_info.with_declared_type(col.sql_type.clone())
+            } else {
+                type_info
+            };
+            Some((source, type_info))
+        });
+    let (_, mut found) = matches.next()?;
+    if qualifier.is_some() {
+        return Some(found);
+    }
+    for (source, other) in matches {
+        if !source
+            .merged
+            .iter()
+            .any(|merged| same_name(merged, col_name, fold_case))
+        {
+            return Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false));
+        }
+        // A merged column takes the side that cannot be null-extended.
+        if found.join_group.is_some() && other.join_group.is_none() {
+            found = other;
+        }
+    }
+    Some(found)
+}
+
+/// The column `name` of `source`. A declared column wins over an implicit one
+/// of the same name (`rowid` of a table that declares a `rowid` column is that
+/// column), and an exact spelling over one that differs in case.
+fn source_column<'s>(source: &'s ScopeSource, name: &str, fold_case: bool) -> Option<&'s ScopeColumn> {
+    [&source.columns, &source.implicit_columns]
+        .into_iter()
+        .find_map(|columns| {
+            columns
+                .iter()
+                .find(|c| c.name == name)
+                .or_else(|| columns.iter().find(|c| same_name(&c.name, name, fold_case)))
+        })
+}
+
+pub(super) fn same_name(name: &str, reference: &str, fold_case: bool) -> bool {
+    if fold_case {
+        name.eq_ignore_ascii_case(reference)
+    } else {
+        name == reference
+    }
+}
+
+/// Whether `scope` settles a name its columns do not have, so the search must
+/// not continue outward: a qualifier names one of its sources, or an
+/// unqualified name may belong to a source whose columns scythe cannot type.
+fn scope_claims_name(scope: &Scope, qualifier: Option<&str>) -> bool {
+    scope.sources.iter().any(|source| match qualifier {
+        Some(qual) => source.alias == qual || source.table_name == qual,
+        None => source.columns.is_empty(),
+    })
+}
+
+fn is_integer(neutral_type: &str) -> bool {
+    matches!(neutral_type, "int16" | "int32" | "int64")
+}
+
+/// The result of MySQL's unsigned integer arithmetic and of its bit operators, `BIGINT UNSIGNED`.
+/// `int64` is the neutral type, as for an unsigned column; `sql_type` keeps the signedness.
+fn mysql_unsigned(nullable: bool) -> TypeInfo {
+    let mut ti = TypeInfo::new("int64", nullable);
+    ti.sql_type = Some("bigint unsigned".to_string());
+    ti
+}
+
+/// The `sql_type` of a MySQL signed integer whose width only the server knows: a literal, or
+/// integer arithmetic. The server sends `INT` or `BIGINT` for either, by the operands' lengths,
+/// `MariaDB` and MySQL differently, and a derived table narrows a literal to `INT`.
+pub(super) const MYSQL_ANY_WIDTH: &str = "int";
+
+/// The `sql_type` of a MySQL or `MariaDB` `DECIMAL` that only ever holds integers, such as a `SUM`
+/// of integers or a choice between signed and unsigned ones. A backend without a decimal type
+/// reads it as an integer, and a parameter compared with it is one.
+pub const MYSQL_INTEGER_DECIMAL: &str = "decimal(65,0)";
+
+fn mysql_integer_decimal(nullable: bool) -> TypeInfo {
+    let mut ti = TypeInfo::new("decimal", nullable);
+    ti.sql_type = Some(MYSQL_INTEGER_DECIMAL.to_string());
+    ti
+}
+
+fn is_integer_decimal(ti: &TypeInfo) -> bool {
+    ti.sql_type.as_deref() == Some(MYSQL_INTEGER_DECIMAL)
+}
+
+/// Whether MySQL holds only integers in `ti`.
+fn is_integral(ti: &TypeInfo) -> bool {
+    is_integer(&ti.neutral_type) || ti.neutral_type == "bool" || is_integer_decimal(ti)
+}
+
+/// MySQL computes a `BOOLEAN`, which is a `TINYINT`, as the integer it is.
+fn mysql_operand(ti: &TypeInfo) -> TypeInfo {
+    if ti.neutral_type == "bool" {
+        TypeInfo::new("int32", ti.nullable)
+    } else {
+        ti.clone()
+    }
+}
+
+fn is_unsigned(ti: &TypeInfo) -> bool {
+    is_integer(&ti.neutral_type) && ti.sql_type.as_deref().is_some_and(|sql| sql.ends_with(" unsigned"))
+}
+
+/// The rank of an unsigned SQL type by width.
+fn unsigned_rank(sql_type: &str) -> u8 {
+    match sql_type.split_once(' ').map_or(sql_type, |(name, _)| name) {
+        "tinyint" => 0,
+        "smallint" => 1,
+        "mediumint" => 2,
+        "bigint" => 4,
+        _ => 3,
+    }
+}
+
+/// Whether the window of `func` holds the current row, so that an aggregate over it sees a row.
+/// A named window is not resolved, so its frame is unknown.
+fn window_holds_current_row(func: &ast::Function) -> bool {
+    let Some(ast::WindowType::WindowSpec(spec)) = &func.over else {
+        return false;
+    };
+    spec.window_name.is_none()
+        && spec.window_frame.as_ref().is_none_or(|frame| {
+            !matches!(frame.start_bound, ast::WindowFrameBound::Following(_))
+                && !matches!(frame.end_bound, Some(ast::WindowFrameBound::Preceding(_)))
+        })
+}
+
+/// Whether an aggregate over the window of `func` can have no value to aggregate.
+fn aggregates_no_value(func: &ast::Function, argument_nullable: bool) -> bool {
+    argument_nullable || func.filter.is_some() || !window_holds_current_row(func)
+}
+
+/// Whether `expr` is a numeric literal other than zero, so that dividing by it never gives NULL.
+fn is_nonzero_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(vws) => {
+            matches!(&vws.value, ast::Value::Number(text, _) if text.parse::<f64>().is_ok_and(|value| value != 0.0))
+        }
+        Expr::Nested(inner) => is_nonzero_literal(inner),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: inner,
+        } => is_nonzero_literal(inner),
+        _ => false,
+    }
+}
+
 impl<'a> Analyzer<'a> {
+    /// MySQL computes and returns integer expressions as `BIGINT`, whatever the operands' width.
+    /// MariaDB returns `INT` for some, which an `int64` still holds.
+    fn widen_mysql_integer(&self, mut ti: TypeInfo) -> TypeInfo {
+        if self.catalog.dialect() == SqlDialect::MySQL && is_integer(&ti.neutral_type) {
+            ti.neutral_type = "int64".to_string();
+        }
+        ti
+    }
+
+    /// The type MySQL or MariaDB gives an integer chosen among `values`, as `COALESCE`, `CASE`
+    /// or `UNION` do, when one of them is unsigned; `None` otherwise. All unsigned gives the
+    /// widest. A mix with signed ones is `DECIMAL` on MariaDB, and on MySQL `BIGINT`, or
+    /// `DECIMAL` where an operand is `BIGINT UNSIGNED`. A `NULL` or placeholder takes no part.
+    pub(super) fn mysql_integer_choice(&self, values: &[TypeInfo]) -> Option<TypeInfo> {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return None;
+        }
+        let typed: Vec<&TypeInfo> = values.iter().filter(|ti| ti.neutral_type != "unknown").collect();
+        if !typed.iter().all(|ti| is_integral(ti)) {
+            return None;
+        }
+        let widest = typed
+            .iter()
+            .filter(|ti| is_unsigned(ti))
+            .max_by_key(|ti| ti.sql_type.as_deref().map(unsigned_rank));
+        let decimal = typed.iter().any(|ti| is_integer_decimal(ti));
+        if widest.is_none() && !decimal {
+            return None;
+        }
+        let nullable = values.iter().any(|ti| ti.nullable);
+        if let Some(widest) = widest
+            && typed.iter().all(|ti| is_unsigned(ti))
+        {
+            let mut result = TypeInfo::new(widest.neutral_type.clone(), nullable);
+            result.sql_type.clone_from(&widest.sql_type);
+            return Some(result);
+        }
+        let exceeds_bigint = decimal
+            || self.catalog.engine() == Some("mariadb")
+            || typed.iter().any(|ti| is_unsigned(ti) && ti.neutral_type == "int64");
+        if exceeds_bigint {
+            return Some(mysql_integer_decimal(nullable));
+        }
+        let mut result = TypeInfo::new("int64", nullable);
+        // MySQL sends the width the operands need, which a driver has to be told to widen.
+        result.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+        Some(result)
+    }
+
+    /// Whether the engine adds up `FLOAT` values as `DOUBLE`. PostgreSQL's `sum(real)` is `real`.
+    fn sums_floats_as_double(&self) -> bool {
+        matches!(
+            self.catalog.dialect(),
+            SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql
+        ) || self.catalog.engine() == Some("duckdb")
+    }
+
+    /// The result of `+`, `-`, `*`, `%` or `DIV`, widened to the wider operand (#121). MySQL
+    /// computes integers as `BIGINT`, `UNSIGNED` when `unsigned`.
+    fn arithmetic(&self, left: &TypeInfo, right: &TypeInfo, unsigned: bool) -> TypeInfo {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return widen_type_info(left, right);
+        }
+        let (left, right) = (mysql_operand(left), mysql_operand(right));
+        let widened = widen_type_info(&left, &right);
+        if !is_integer(&widened.neutral_type) {
+            if widened.neutral_type == "decimal" && is_integral(&left) && is_integral(&right) {
+                return mysql_integer_decimal(widened.nullable);
+            }
+            return widened;
+        }
+        if unsigned {
+            return mysql_unsigned(widened.nullable);
+        }
+        let mut ti = self.widen_mysql_integer(widened);
+        // A string or placeholder operand can make the server compute something else.
+        if is_integer(&left.neutral_type) && is_integer(&right.neutral_type) {
+            ti.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+        }
+        ti
+    }
+
+    /// `-x` or `abs(x)`, which is `unsigned` for `abs` of an unsigned value.
+    fn unary_arithmetic(&self, ti: TypeInfo, unsigned: bool) -> TypeInfo {
+        if self.catalog.dialect() != SqlDialect::MySQL {
+            return ti;
+        }
+        self.arithmetic(&ti, &ti, unsigned)
+    }
+
+    /// MySQL, MariaDB and SQLite give NULL, not an error, for a zero divisor.
+    fn nullable_by_zero(&self, mut ti: TypeInfo, divisor: &Expr) -> TypeInfo {
+        ti.nullable |=
+            matches!(self.catalog.dialect(), SqlDialect::MySQL | SqlDialect::SQLite) && !is_nonzero_literal(divisor);
+        ti
+    }
+
+    fn infer_mysql_mod_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
+        let args = self.get_function_args(func);
+        let [dividend, divisor] = args.as_slice() else {
+            return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true);
+        };
+        let left = self.infer_expr_type(dividend, scope);
+        let right = self.infer_expr_type(divisor, scope);
+        let ti = self.arithmetic(&left, &right, is_unsigned(&left));
+        self.nullable_by_zero(ti, divisor)
+    }
+
+    /// MySQL's `IF(condition, then, otherwise)` and SQLite's `iif`, whose `otherwise` may be
+    /// left out.
+    fn infer_if_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
+        let args = self.get_function_args(func);
+        let null = Expr::Value(ast::Value::Null.with_empty_span());
+        let (condition, then, otherwise) = match args.as_slice() {
+            [condition, then, otherwise] => (condition, then, otherwise),
+            [condition, then] if self.catalog.dialect() == SqlDialect::SQLite => (condition, then, &null),
+            _ => return TypeInfo::new(UNRESOLVED_EXPR_MARKER, true),
+        };
+        let placeholder = |analyzer: &mut Self, expr: &Expr| match expr {
+            Expr::Value(vws) => {
+                value_is_placeholder(vws).and_then(|p| analyzer.resolve_placeholder_position(p, vws.span))
+            }
+            _ => None,
+        };
+        let _ = self.infer_expr_type(condition, scope);
+        if let Some(position) = placeholder(self, condition) {
+            self.register_param(
+                position,
+                Some("flag".to_string()),
+                Some("bool".to_string()),
+                false,
+                None,
+            );
+        }
+        let first = self.infer_expr_type(then, scope);
+        let second = self.infer_expr_type(otherwise, scope);
+        let result = widen_neutral_type(&first.neutral_type, &second.neutral_type);
+        let nullable = first.nullable || second.nullable;
+        let choice = self.mysql_integer_choice(&[first, second]);
+        let param_type = choice.as_ref().map_or(result.as_str(), TypeInfo::param_neutral_type);
+        for (branch, other) in [(then, otherwise), (otherwise, then)] {
+            if let Some(position) = placeholder(self, branch) {
+                let neutral = (param_type != "unknown").then(|| param_type.to_string());
+                self.register_param(position, expr_name(other), neutral, false, None);
+            }
+        }
+        choice.unwrap_or_else(|| TypeInfo::new(result, nullable))
+    }
+
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
+        let mut ti = self.infer_expr_kind_type(expr, scope);
+        ti.database_not_null &= matches!(
+            expr,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_)
+        );
+        ti
+    }
+
+    fn infer_expr_kind_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
             Expr::Identifier(ident) => {
                 let col_name = if ident.quote_style.is_some() {
@@ -16,17 +368,22 @@ impl<'a> Analyzer<'a> {
                 } else {
                     ident.value.to_lowercase()
                 };
-                self.resolve_column_in_scope(&col_name, None, scope)
+                let errors = self.column_errors.borrow().len();
+                let ti = self.resolve_column_in_scope(&col_name, None, scope);
+                if self.non_columns.contains(&ident.span) {
+                    self.column_errors.borrow_mut().truncate(errors);
+                }
+                ti
             }
 
             Expr::CompoundIdentifier(parts) => {
                 if parts.len() == 2 {
                     let qualifier = parts[0].value.to_lowercase();
-                    let col_name = parts[1].value.to_lowercase();
+                    let col_name = quoted_sql_name(&parts[1]);
                     self.resolve_column_in_scope(&col_name, Some(&qualifier), scope)
                 } else if parts.len() >= 3 {
                     let qualifier = parts[parts.len() - 2].value.to_lowercase();
-                    let col_name = parts[parts.len() - 1].value.to_lowercase();
+                    let col_name = quoted_sql_name(&parts[parts.len() - 1]);
                     self.resolve_column_in_scope(&col_name, Some(&qualifier), scope)
                 } else {
                     // Unreachable via `Parser::parse_sql` -- sqlparser never emits a
@@ -43,7 +400,16 @@ impl<'a> Analyzer<'a> {
                     // see #122. `literal_number_neutral_type` decides
                     // between int64/decimal/float64 from the literal's raw
                     // text.
-                    TypeInfo::new(literal_number_neutral_type(text), false)
+                    let mut literal = TypeInfo::new(literal_number_neutral_type(text), false);
+                    let fits_int = literal.neutral_type == "int32";
+                    // MariaDB types a literal `INT` wherever it is read.
+                    if self.catalog.engine() != Some("mariadb") && is_integer(&literal.neutral_type) {
+                        literal = self.widen_mysql_integer(literal);
+                        if fits_int && self.catalog.dialect() == SqlDialect::MySQL {
+                            literal.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+                        }
+                    }
+                    literal
                 } else if value_is_string(vws) {
                     // A string literal is non-nullable everywhere except
                     // Oracle's `''`, which the engine stores as NULL --
@@ -66,8 +432,15 @@ impl<'a> Analyzer<'a> {
                     // (#170). `resolve_placeholder_position` handles both: it parses
                     // `$N` exactly as before and, for `?`, assigns (and memoizes by
                     // span) the next positional slot.
-                    if let Some(pos) = self.resolve_placeholder_position(p, vws.span) {
+                    let position = self.resolve_placeholder_position(p, vws.span);
+                    if let Some(pos) = position {
                         self.register_param(pos, None, None, false, None);
+                    }
+                    // A `-- @type $N = <type>` declaration is the type this
+                    // placeholder was given, so the projected column has one.
+                    // Nullable like the `$N::<type>` cast it stands in for.
+                    if let Some(declared) = position.and_then(|pos| self.param_type_overrides.get(&pos)) {
+                        return TypeInfo::new(declared.clone(), true);
                     }
                     // ~keep Same "nothing to infer a type from" shape as the NULL arm
                     // above -- a bare placeholder reached with no CAST/comparison/
@@ -95,7 +468,17 @@ impl<'a> Analyzer<'a> {
                     ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
                     ast::CastKind::Cast | ast::CastKind::DoubleColon => inner_ti.nullable,
                 };
-                TypeInfo::new(neutral, nullable)
+                let mut cast = TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string());
+                // Keeps the identifier type visible to codegen, which rejects what its driver cannot read.
+                if self.catalog.dialect() == SqlDialect::PostgreSQL {
+                    cast.sql_type = internal_value_type(&data_type.to_string());
+                }
+                if self.catalog.dialect() == SqlDialect::MySQL
+                    && matches!(data_type, ast::DataType::Unsigned | ast::DataType::UnsignedInteger)
+                {
+                    cast.sql_type = Some("bigint unsigned".to_string());
+                }
+                cast
             }
 
             Expr::Function(func) => self.infer_function_type(func, scope),
@@ -106,14 +489,52 @@ impl<'a> Analyzer<'a> {
 
                 match op {
                     BinaryOperator::StringConcat => TypeInfo::new("string", left_ti.nullable || right_ti.nullable),
-                    BinaryOperator::Plus
-                    | BinaryOperator::Minus
-                    | BinaryOperator::Multiply
-                    | BinaryOperator::Divide
-                    | BinaryOperator::Modulo => {
-                        // Widen to the wider operand type instead of always
-                        // taking the left one -- see #121.
-                        widen_type_info(&left_ti, &right_ti)
+                    BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply => {
+                        let unsigned = is_unsigned(&left_ti) || is_unsigned(&right_ti);
+                        self.arithmetic(&left_ti, &right_ti, unsigned)
+                    }
+                    // The result of MySQL's `%` takes the dividend's signedness.
+                    BinaryOperator::Modulo => {
+                        let ti = self.arithmetic(&left_ti, &right_ti, is_unsigned(&left_ti));
+                        self.nullable_by_zero(ti, right)
+                    }
+                    BinaryOperator::Divide => {
+                        let mysql = self.catalog.dialect() == SqlDialect::MySQL;
+                        let mut widened = if mysql {
+                            widen_type_info(&mysql_operand(&left_ti), &mysql_operand(&right_ti))
+                        } else {
+                            widen_type_info(&left_ti, &right_ti)
+                        };
+                        if mysql && is_integer(&widened.neutral_type) {
+                            widened.neutral_type = "decimal".to_string();
+                        }
+                        self.nullable_by_zero(widened, right)
+                    }
+                    BinaryOperator::MyIntegerDivide => {
+                        let unsigned = is_unsigned(&left_ti) || is_unsigned(&right_ti);
+                        let mut ti = self.arithmetic(&left_ti, &right_ti, unsigned);
+                        // `DIV` is an integer whatever the operands are.
+                        if self.catalog.dialect() == SqlDialect::MySQL && !is_integer(&ti.neutral_type) {
+                            ti = if unsigned {
+                                mysql_unsigned(ti.nullable)
+                            } else {
+                                let mut integer = TypeInfo::new("int64", ti.nullable);
+                                integer.sql_type = Some(MYSQL_ANY_WIDTH.to_string());
+                                integer
+                            };
+                        }
+                        self.nullable_by_zero(ti, right)
+                    }
+                    BinaryOperator::BitwiseAnd
+                    | BinaryOperator::BitwiseOr
+                    | BinaryOperator::BitwiseXor
+                    | BinaryOperator::PGBitwiseShiftLeft
+                    | BinaryOperator::PGBitwiseShiftRight
+                        if self.catalog.dialect() == SqlDialect::MySQL
+                            && left_ti.neutral_type != "bytes"
+                            && right_ti.neutral_type != "bytes" =>
+                    {
+                        mysql_unsigned(left_ti.nullable || right_ti.nullable)
                     }
                     BinaryOperator::Eq
                     | BinaryOperator::NotEq
@@ -122,7 +543,22 @@ impl<'a> Analyzer<'a> {
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq
                     | BinaryOperator::And
-                    | BinaryOperator::Or => {
+                    | BinaryOperator::Or
+                    | BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch
+                    // jsonb key-existence, containment and jsonpath/text-search
+                    // match operators are predicates wherever they appear (#394).
+                    // The parser only produces these for PostgreSQL and Generic.
+                    | BinaryOperator::Question
+                    | BinaryOperator::QuestionPipe
+                    | BinaryOperator::QuestionAnd
+                    | BinaryOperator::AtArrow
+                    | BinaryOperator::ArrowAt
+                    | BinaryOperator::AtQuestion
+                    | BinaryOperator::AtAt => {
+                        self.bind_jsonb_predicate_params(op, (left, &left_ti), (right, &right_ti));
                         // SQL is three-valued: a comparison (or AND/OR) with
                         // a NULL operand yields NULL, not `false` (#119).
                         // `false AND NULL = false` is a stricter true
@@ -142,14 +578,27 @@ impl<'a> Analyzer<'a> {
                 let ti = self.infer_expr_type(inner, scope);
                 match op {
                     UnaryOperator::Not => TypeInfo::new("bool", ti.nullable),
-                    UnaryOperator::Minus | UnaryOperator::Plus => ti,
-                    _ => ti,
+                    // Negating an unsigned value gives a signed one.
+                    UnaryOperator::Minus => self.unary_arithmetic(ti, false),
+                    UnaryOperator::Plus => ti,
+                    UnaryOperator::BitwiseNot
+                        if self.catalog.dialect() == SqlDialect::MySQL && ti.neutral_type != "bytes" =>
+                    {
+                        mysql_unsigned(ti.nullable)
+                    }
+                    // Square root, absolute value, factorial and the like
+                    // change the type, so the operand's declared type no
+                    // longer describes the result.
+                    _ => ti.computed(),
                 }
             }
 
             Expr::Nested(inner) => self.infer_expr_type(inner, scope),
 
             Expr::IsNull(_) | Expr::IsNotNull(_) => TypeInfo::new("bool", false),
+
+            // The null-safe comparisons never yield NULL.
+            Expr::IsDistinctFrom(..) | Expr::IsNotDistinctFrom(..) => TypeInfo::new("bool", false),
 
             Expr::IsTrue(_)
             | Expr::IsFalse(_)
@@ -158,24 +607,22 @@ impl<'a> Analyzer<'a> {
             | Expr::IsUnknown(_)
             | Expr::IsNotUnknown(_) => TypeInfo::new("bool", false),
 
-            Expr::InList {
-                expr: col_expr, list, ..
+            Expr::In {
+                expr: col_expr,
+                target: InTarget::List(list),
+                ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                for item in list {
-                    if let Expr::Value(vws) = item
-                        && let Some(p) = value_is_placeholder(vws)
-                        && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                    {
-                        let col_name = expr_to_name(col_expr);
-                        self.register_param(pos, Some(col_name), Some(col_ti.neutral_type.clone()), false, None);
-                    }
-                }
+                self.bind_in_list_params(col_expr, &col_ti, list);
                 // `NULL IN (1, 2)` is NULL, not false (#119).
                 TypeInfo::new("bool", col_ti.nullable)
             }
 
-            Expr::InSubquery { expr: col_expr, .. } => {
+            Expr::In {
+                expr: col_expr,
+                target: InTarget::Subquery(_),
+                ..
+            } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
                 TypeInfo::new("bool", col_ti.nullable)
             }
@@ -187,9 +634,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                let _col_name = expr_to_name(col_expr);
-                self.collect_param_from_expr_with_type(low, &col_ti.neutral_type, "start");
-                self.collect_param_from_expr_with_type(high, &col_ti.neutral_type, "end");
+                self.bind_between_params(&col_ti, low, high);
                 let low_ti = self.infer_expr_type(low, scope);
                 let high_ti = self.infer_expr_type(high, scope);
                 // `NULL BETWEEN 1 AND 5` is NULL, not false (#119).
@@ -207,10 +652,24 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                self.collect_param_from_expr_with_type(pattern, "string", &expr_to_name(col_expr));
+                self.collect_named_param(pattern, Some("string"), expr_name(col_expr).as_deref(), false);
                 let pattern_ti = self.infer_expr_type(pattern, scope);
                 // `NULL LIKE 'A%'` is NULL, not false (#119, #163).
                 TypeInfo::new("bool", col_ti.nullable || pattern_ti.nullable)
+            }
+
+            // MySQL `RLIKE` and `SIMILAR TO` are boolean like the other pattern
+            // matches, NULL when either operand is. Their pattern placeholders
+            // are bound by `collect_pattern_operand_params`.
+            Expr::RLike {
+                expr: left, pattern, ..
+            }
+            | Expr::SimilarTo {
+                expr: left, pattern, ..
+            } => {
+                let left_ti = self.infer_expr_type(left, scope);
+                let pattern_ti = self.infer_expr_type(pattern, scope);
+                TypeInfo::new("bool", left_ti.nullable || pattern_ti.nullable)
             }
 
             Expr::Case {
@@ -229,6 +688,7 @@ impl<'a> Analyzer<'a> {
 
                 let mut result_type = "unknown".to_string();
                 let mut any_nullable = false;
+                let mut arm_types = Vec::with_capacity(conditions.len() + 1);
 
                 for case_when in conditions {
                     let _ = self.infer_expr_type(&case_when.condition, scope);
@@ -238,8 +698,10 @@ impl<'a> Analyzer<'a> {
                     {
                         match &operand_ti {
                             Some(op_ti) => {
-                                let name = operand.as_ref().map(|op| expr_to_name(op));
-                                self.register_param(pos, name, Some(op_ti.neutral_type.clone()), false, None);
+                                self.note_param_sql_type(&case_when.condition, op_ti.sql_type.as_deref());
+                                let name = operand.as_ref().and_then(|op| expr_name(op));
+                                let neutral = op_ti.param_neutral_type().to_string();
+                                self.register_param(pos, name, Some(neutral), false, None);
                             }
                             None => {
                                 self.register_param(
@@ -261,6 +723,7 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable && !guarded {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 }
 
                 if let Some(else_expr) = else_result {
@@ -269,17 +732,24 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 } else {
                     any_nullable = true;
                 }
 
-                TypeInfo::new(result_type, any_nullable)
+                let mut result = self.mysql_integer_choice(&arm_types).unwrap_or_else(|| {
+                    TypeInfo::new(result_type, false).with_sql_type(shared_internal_type(&arm_types))
+                });
+                result.nullable = any_nullable;
+                result
             }
 
             Expr::Subquery(query) => {
-                if let Ok(cols) = self.analyze_query(query)
-                    && let Some(first) = cols.first()
-                {
+                // Analyzed against the enclosing scope, so a correlated column
+                // resolves and its placeholders are typed; a repeat visit
+                // re-registers the same positions, which merge.
+                let cols = self.analyze_subquery_recording(query, scope);
+                if let Some(first) = cols.first() {
                     // A scalar subquery evaluates to SQL NULL when it matches
                     // zero rows, regardless of the projected column's own
                     // nullability — unless the query is guaranteed to return
@@ -291,49 +761,35 @@ impl<'a> Analyzer<'a> {
                     } else {
                         true
                     };
-                    return TypeInfo::new(first.neutral_type.clone(), nullable);
+                    let mut ti = TypeInfo::new(first.neutral_type.clone(), nullable)
+                        .with_sql_type(internal_value_type(&first.sql_type));
+                    if first.sql_type.ends_with(" unsigned") || first.sql_type == MYSQL_INTEGER_DECIMAL {
+                        ti.sql_type = Some(first.sql_type.clone());
+                    }
+                    return ti;
                 }
-                // The inner query failed to analyze (its error is dropped here,
-                // a pre-existing and separate gap from #223) or produced no
-                // columns -- either way there is nothing to give this scalar
-                // subquery a type, so mark it rather than surface a bare
-                // "unknown".
+                // The inner query failed to analyze (its error is recorded and
+                // returned by `analyze()`) or produced no columns -- either way
+                // there is nothing to give this scalar subquery a type, so mark
+                // it rather than surface a bare "unknown".
                 TypeInfo::new(UNRESOLVED_EXPR_MARKER, true)
             }
 
             Expr::Exists { .. } => TypeInfo::new("bool", false),
 
-            Expr::AnyOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
-                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
-                TypeInfo::new("bool", false)
-            }
-
-            Expr::AllOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
+            // `ALL` needs the same array registration as `ANY`, cast operands
+            // (`$1::text[]`) included; without it the placeholder never reached
+            // the signature while the emitted SQL still referenced it (#295).
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                self.bind_quantified_param(left, right, scope);
                 TypeInfo::new("bool", false)
             }
 
             Expr::Array(arr) => {
                 if let Some(first) = arr.elem.first() {
                     let ti = self.infer_expr_type(first, scope);
-                    TypeInfo::new(format!("array<{}>", ti.neutral_type), false)
+                    let sql_type = array_of_internal(&ti);
+                    TypeInfo::new(format!("array<{}>", ti.neutral_type), false).with_sql_type(sql_type)
                 } else {
                     TypeInfo::new("array<unknown>", false)
                 }
@@ -424,6 +880,9 @@ impl<'a> Analyzer<'a> {
 
             Expr::Ceil { expr: inner, .. } | Expr::Floor { expr: inner, .. } => {
                 let ti = self.infer_expr_type(inner, scope);
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(ti.nullable);
+                }
                 TypeInfo::new(ti.neutral_type, ti.nullable)
             }
 
@@ -432,64 +891,79 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Whether the engine matches column names whatever their case, quoted or not.
+    pub(super) fn folds_column_case(&self) -> bool {
+        matches!(
+            self.catalog.dialect(),
+            SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql
+        ) || self.catalog.engine() == Some("duckdb")
+    }
+
+    /// Resolve a column against `scope`, then against the enclosing queries'
+    /// scopes (innermost first) when `scope` does not have it, so a local
+    /// column always wins over an outer one. Within a scope each source is
+    /// searched on its own, declared columns before implicit ones, so a bare
+    /// name that one source declares and another provides implicitly is
+    /// ambiguous.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        if let Some(qual) = qualifier {
-            for source in &scope.sources {
-                if (source.alias == qual || source.table_name == qual)
-                    && let Some(col) = source.columns.iter().find(|c| c.name == col_name)
-                {
-                    return TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
+        let fold_case = self.folds_column_case();
+        for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
+            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate, fold_case) {
+                if column_resolution_error(&found.neutral_type).is_some() {
+                    self.column_errors.borrow_mut().push(found.neutral_type.clone());
                 }
+                return found;
             }
-        } else {
-            let mut found: Option<TypeInfo> = None;
-            for source in &scope.sources {
-                if let Some(col) = source.columns.iter().find(|c| c.name == col_name) {
-                    let ti = TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                    if found.is_some() {
-                        return TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false);
-                    }
-                    found = Some(ti);
-                }
-            }
-            if let Some(ti) = found {
-                return ti;
+            if scope_claims_name(candidate, qualifier) {
+                break;
             }
         }
-
-        let has_sources = scope.sources.iter().any(|s| !s.columns.is_empty());
-        if has_sources {
-            return TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true);
+        // ~keep Nothing in scope has the column -- including a scope with no typed
+        // columns at all (no FROM clause, or only FROM-clause functions scythe
+        // cannot type). It is a user error either way, reported as PostgreSQL
+        // does (`column "x" does not exist`), not as the generic #223 marker
+        // "scythe could not determine a type for this expression".
+        if qualifier.is_none()
+            && let Some((_, alias_type)) = self
+                .visible_aliases
+                .iter()
+                .find(|(alias, _)| names_match(self.catalog.dialect(), alias, col_name))
+        {
+            return alias_type.clone();
         }
+        let marker = format!("{UNKNOWN_COLUMN_MARKER}{col_name}");
+        // PostgreSQL reads a bare relation name that is no column as that
+        // relation's whole-row value (`to_jsonb(users)`).
+        let whole_row = qualifier.is_none()
+            && self.catalog.dialect() == SqlDialect::PostgreSQL
+            && std::iter::once(scope)
+                .chain(&self.outer_scopes)
+                .flat_map(|candidate| &candidate.sources)
+                .any(|source| source.alias == col_name);
+        if !whole_row && !self.may_not_be_a_column(col_name, qualifier, scope) {
+            self.column_errors.borrow_mut().push(marker.clone());
+        }
+        TypeInfo::new(marker, true)
+    }
 
-        // ~keep No source in scope carries any typed columns at all (no FROM clause,
-        // or every FROM-clause function is one scythe cannot type). The name still
-        // resolves against nothing, so this is the same user error as the branch
-        // above and reports identically -- PostgreSQL says `column "x" does not
-        // exist` for `SELECT COALESCE(x, 'y')` too. Deliberately not the generic
-        // #223 marker: "scythe could not determine a type for this expression" would
-        // describe scythe's difficulty rather than the user's typo.
-        TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true)
+    /// Whether an unresolved name may still be valid: a pseudo-column, a
+    /// column of a `FROM` function, or a field of a struct column.
+    fn may_not_be_a_column(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> bool {
+        let struct_access = self.catalog.engine() == Some("duckdb") || self.catalog.dialect() == SqlDialect::Snowflake;
+        is_pseudo_column(self.catalog, qualifier, col_name)
+            || std::iter::once(scope)
+                .chain(&self.outer_scopes)
+                .flat_map(|candidate| &candidate.sources)
+                .any(|source| {
+                    (source.from_function && qualifier.is_none_or(|qual| source.alias == qual))
+                        || (struct_access && source.columns.iter().any(|c| Some(c.name.as_str()) == qualifier))
+                })
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
-        let func_name = object_name_to_string(&func.name).to_lowercase();
+        let qualified_name = object_name_to_string(&func.name).to_lowercase();
+        // The built-in arms below match the unqualified name, so `pg_catalog.lower` types like `lower`.
+        let func_name = builtin_function_name(&qualified_name).to_string();
         let is_window = func.over.is_some();
 
         let first_arg_ti = self.get_first_arg_type(func, scope);
@@ -499,15 +973,20 @@ impl<'a> Analyzer<'a> {
             "count" => TypeInfo::new("int64", false),
             "sum" => {
                 // See `sum_result_type` for the engine semantics this mirrors.
+                let mysql = self.catalog.dialect() == SqlDialect::MySQL;
+                let nullable = !is_window || aggregates_no_value(func, first_arg_nullable);
+                // MySQL sums every exact value, `BOOLEAN` included, as `DECIMAL`.
+                if mysql && first_arg_ti.as_ref().is_some_and(is_integral) {
+                    return mysql_integer_decimal(nullable);
+                }
                 let base_type = first_arg_ti
                     .as_ref()
-                    .map(|ti| sum_result_type(&ti.neutral_type))
+                    .map(|ti| match ti.neutral_type.as_str() {
+                        "float32" if self.sums_floats_as_double() => "float64".to_string(),
+                        neutral => sum_result_type(neutral),
+                    })
                     .unwrap_or_else(|| "int64".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, false)
-                } else {
-                    TypeInfo::new(base_type, true)
-                }
+                TypeInfo::new(base_type, nullable)
             }
             "avg" => {
                 // See `avg_result_type` for the engine semantics this mirrors.
@@ -515,22 +994,26 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|ti| avg_result_type(&ti.neutral_type))
                     .unwrap_or_else(|| "decimal".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, false)
-                } else {
-                    TypeInfo::new(base_type, true)
-                }
+                TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable))
             }
             "min" | "max" => {
                 let base_type = first_arg_ti
                     .as_ref()
                     .map(|ti| ti.neutral_type.clone())
                     .unwrap_or_else(|| "unknown".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, first_arg_nullable)
-                } else {
-                    TypeInfo::new(base_type, true)
+                let internal = first_arg_ti.as_ref().and_then(internal_type_of);
+                let mut ti = TypeInfo::new(base_type, !is_window || aggregates_no_value(func, first_arg_nullable))
+                    .with_sql_type(internal);
+                // A `TINYINT` keeps its name too: a driver reads it as an 8-bit integer.
+                if let Some(argument) = first_arg_ti.filter(|argument| {
+                    is_unsigned(argument)
+                        || is_integer_decimal(argument)
+                        || self.catalog.dialect() == SqlDialect::MySQL
+                            && argument.sql_type.as_deref() == Some("tinyint")
+                }) {
+                    ti.sql_type = argument.sql_type;
                 }
+                ti
             }
             "string_agg" | "array_agg" => {
                 let base_type = if func_name == "string_agg" {
@@ -542,7 +1025,11 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or_else(|| "unknown".to_string());
                     format!("array<{}>", inner)
                 };
-                TypeInfo::new(base_type, true)
+                let sql_type = match func_name.as_str() {
+                    "array_agg" => first_arg_ti.as_ref().and_then(array_of_internal),
+                    _ => None,
+                };
+                TypeInfo::new(base_type, true).with_sql_type(sql_type)
             }
             "bool_and" | "bool_or" | "every" => TypeInfo::new("bool", true),
             // ~keep `jsonb_agg` is `json_agg` with a different storage type, not a
@@ -572,13 +1059,20 @@ impl<'a> Analyzer<'a> {
             "json_object_agg" | "jsonb_object_agg" => TypeInfo::new("json", true),
             "row_to_json" => self
                 .infer_nested_aggregate_type(func, scope, WrapArray::No)
-                .unwrap_or_else(|| TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{func_name}"), first_arg_nullable)),
+                .unwrap_or_else(|| {
+                    TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), first_arg_nullable)
+                }),
 
-            "coalesce" => {
+            "if" if self.catalog.dialect() == SqlDialect::MySQL => self.infer_if_type(func, scope),
+            "iif" if self.catalog.dialect() == SqlDialect::SQLite => self.infer_if_type(func, scope),
+            name if name == "coalesce"
+                || (name == "ifnull" && matches!(self.catalog.dialect(), SqlDialect::MySQL | SqlDialect::SQLite)) =>
+            {
                 let args = self.get_function_args(func);
                 let mut result_type = "unknown".to_string();
                 let mut any_non_nullable = false;
                 let mut coalesce_name: Option<String> = None;
+                let mut arg_types = Vec::with_capacity(args.len());
 
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
@@ -594,33 +1088,51 @@ impl<'a> Analyzer<'a> {
                     if coalesce_name.is_none()
                         && !matches!(arg, Expr::Value(vws) if value_is_placeholder(vws).is_some())
                     {
-                        let n = expr_to_name(arg);
-                        if n != "unknown" {
-                            coalesce_name = Some(n);
-                        }
+                        coalesce_name = expr_name(arg);
+                    }
+                    arg_types.push(ti);
+                }
+                self.report_invalid_coalesce_literals(&args, &arg_types);
+                if let Some(sql_type) = arg_types.iter().find_map(|ti| ti.sql_type.clone()) {
+                    for arg in &args {
+                        self.note_param_sql_type(arg, Some(&sql_type));
                     }
                 }
 
+                let choice = self.mysql_integer_choice(&arg_types);
+                let widened = choice
+                    .as_ref()
+                    .map_or(result_type.as_str(), TypeInfo::param_neutral_type);
                 for arg in &args {
                     if let Expr::Value(vws) = arg
                         && let Some(p) = value_is_placeholder(vws)
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                     {
-                        let param_type = if result_type != "unknown" {
-                            Some(result_type.clone())
-                        } else {
-                            None
-                        };
-                        self.register_param(pos, coalesce_name.clone(), param_type, true, None);
+                        let param_type = (widened != "unknown").then(|| widened.to_string());
+                        match (param_type, coalesce_literal(&args)) {
+                            (Some(neutral), Some(literal)) => {
+                                let evidence = LiteralEvidence::new(p, literal);
+                                self.register_literal_typed_param(pos, coalesce_name.clone(), neutral, true, evidence);
+                            }
+                            (neutral, _) => self.register_param(pos, coalesce_name.clone(), neutral, true, None),
+                        }
                     }
                 }
 
-                TypeInfo::new(result_type, !any_non_nullable)
+                let mut result = choice.unwrap_or_else(|| {
+                    TypeInfo::new(result_type, false).with_sql_type(shared_internal_type(&arg_types))
+                });
+                result.nullable = !any_non_nullable;
+                result
             }
 
             "nullif" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(ti.neutral_type, true)
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(true);
+                }
+                let sql_type = internal_type_of(&ti);
+                TypeInfo::new(ti.neutral_type, true).with_sql_type(sql_type)
             }
 
             // The explicit `ROW(a, b, ...)` row-constructor syntax parses as
@@ -662,10 +1174,21 @@ impl<'a> Analyzer<'a> {
                 TypeInfo::new("int32", first_arg_nullable)
             }
 
-            "abs" | "sign" => first_arg_ti.unwrap_or_else(TypeInfo::unknown),
+            "abs" => {
+                let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                let unsigned = is_unsigned(&ti);
+                self.unary_arithmetic(ti, unsigned)
+            }
+            "sign" => self.widen_mysql_integer(first_arg_ti.unwrap_or_else(TypeInfo::unknown)),
             "ceil" | "ceiling" | "floor" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                if is_integer_decimal(&ti) {
+                    return mysql_integer_decimal(ti.nullable);
+                }
                 TypeInfo::new(ti.neutral_type, ti.nullable)
+            }
+            "round" | "trunc" if first_arg_ti.as_ref().is_some_and(is_integer_decimal) => {
+                mysql_integer_decimal(first_arg_nullable)
             }
             "round" | "trunc" => {
                 // `ROUND(double precision)` returns `double precision`, not
@@ -684,7 +1207,8 @@ impl<'a> Analyzer<'a> {
             "pi" | "random" => TypeInfo::new("float64", false),
             "power" | "sqrt" | "cbrt" | "log" | "ln" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
             | "atan2" | "degrees" | "radians" => TypeInfo::new("float64", first_arg_nullable),
-            "mod" => first_arg_ti.unwrap_or_else(|| TypeInfo::new("int32", false)),
+            "mod" if self.catalog.dialect() == SqlDialect::MySQL => self.infer_mysql_mod_type(func, scope),
+            "mod" => first_arg_ti.map_or_else(|| TypeInfo::new("int32", false), TypeInfo::computed),
             "div" => TypeInfo::new("int64", first_arg_nullable),
             "greatest" | "least" => {
                 let args = self.get_function_args(func);
@@ -696,6 +1220,7 @@ impl<'a> Analyzer<'a> {
                 // result -- the same reasoning as COALESCE.
                 let mut any_proven_non_null = false;
                 let mut any_nullable_arg = false;
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
                     // Widen across every argument instead of taking only
@@ -706,6 +1231,7 @@ impl<'a> Analyzer<'a> {
                     } else {
                         any_proven_non_null = true;
                     }
+                    arg_types.push(ti);
                 }
                 let nullable = if self.catalog.dialect() == SqlDialect::MySQL {
                     // MySQL: NULL if any argument is NULL.
@@ -713,7 +1239,11 @@ impl<'a> Analyzer<'a> {
                 } else {
                     !any_proven_non_null
                 };
-                TypeInfo::new(result_type, nullable)
+                let mut result = self.mysql_integer_choice(&arg_types).unwrap_or_else(|| {
+                    TypeInfo::new(result_type, false).with_sql_type(shared_internal_type(&arg_types))
+                });
+                result.nullable = nullable;
+                result
             }
 
             "now" | "current_timestamp" | "statement_timestamp" | "transaction_timestamp" | "clock_timestamp" => {
@@ -751,16 +1281,79 @@ impl<'a> Analyzer<'a> {
             "make_time" => TypeInfo::new("time", self.any_arg_nullable(func, scope)),
             "make_timestamp" => TypeInfo::new("datetime", self.any_arg_nullable(func, scope)),
             "make_timestamptz" => TypeInfo::new("datetime_tz", self.any_arg_nullable(func, scope)),
-            "make_interval" => TypeInfo::new("interval", self.any_arg_nullable(func, scope)),
+            "make_interval" => {
+                self.register_signature_arg_types(func, MAKE_INTERVAL_SIGNATURE);
+                TypeInfo::new("interval", self.any_arg_nullable(func, scope))
+            }
             "to_timestamp" => TypeInfo::new("datetime_tz", first_arg_nullable),
             "to_date" => TypeInfo::new("date", first_arg_nullable),
             "to_char" => TypeInfo::new("string", first_arg_nullable),
+
+            // PostgreSQL full-text search. `tsvector`/`tsquery` have text
+            // input/output representations and the neutral vocabulary has no
+            // dedicated spelling for either, so both map to `string`; a
+            // backend can still install custom parsers. `ts_rank` is `real`,
+            // i.e. `float32`. All are strict, so nullability follows the
+            // arguments. These were previously rejected as unknown functions
+            // when projected (#300).
+            "to_tsvector"
+            | "to_tsquery"
+            | "plainto_tsquery"
+            | "phraseto_tsquery"
+            | "websearch_to_tsquery"
+            | "setweight" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("string", self.any_arg_nullable(func, scope))
+            }
+            "ts_rank" | "ts_rank_cd" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("float32", self.any_arg_nullable(func, scope))
+            }
+
+            // PostgreSQL jsonpath. `jsonb_path_query`/`_first` are `SETOF
+            // jsonb` / `jsonb`, and `jsonb_path_exists` is `boolean`. A path
+            // may match nothing, so the JSON results are nullable regardless
+            // of the arguments. `_exists` is strict.
+            "jsonb_path_query" | "jsonb_path_query_first" => {
+                self.register_function_arg_types(func, &["json", "string"]);
+                TypeInfo::new("json", true)
+            }
+            "jsonb_path_exists" => {
+                self.register_function_arg_types(func, &["json", "string"]);
+                TypeInfo::new("bool", self.any_arg_nullable(func, scope))
+            }
+
+            // `SETOF text` for the `*_text` variants of the JSON array
+            // expanders; a JSON `null` element still expands to SQL `NULL`.
+            "json_array_elements_text" | "jsonb_array_elements_text" => {
+                self.register_function_arg_types(func, &["json"]);
+                TypeInfo::new("string", true)
+            }
+
+            // Polymorphic: the result column shares the widened type of the
+            // first two arguments, exactly like the FROM-side handler in
+            // `scope.rs` (#300, #123).
+            "generate_series" => {
+                let args = self.get_function_args(func);
+                let mut result_type = "unknown".to_string();
+                for arg in args.iter().take(2) {
+                    let ti = self.infer_expr_type(arg, scope);
+                    result_type = widen_neutral_type(&result_type, &ti.neutral_type);
+                }
+                let result_type = if result_type == "unknown" {
+                    "int32".to_string()
+                } else {
+                    result_type
+                };
+                TypeInfo::new(result_type, false)
+            }
 
             "row_number" | "rank" | "dense_rank" | "cume_dist" | "ntile" | "percent_rank" => {
                 TypeInfo::new("int64", false)
             }
             "lag" | "lead" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                let sql_type = internal_type_of(&ti);
                 // A three-argument LAG/LEAD returns the third argument (the
                 // default) instead of NULL at partition boundaries, so the
                 // result is non-null only when both the tracked expression
@@ -782,11 +1375,12 @@ impl<'a> Analyzer<'a> {
                         true
                     }
                 };
-                TypeInfo::new(ti.neutral_type, nullable)
+                TypeInfo::new(ti.neutral_type, nullable).with_sql_type(sql_type)
             }
             "first_value" | "last_value" | "nth_value" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(ti.neutral_type, true)
+                let sql_type = internal_type_of(&ti);
+                TypeInfo::new(ti.neutral_type, true).with_sql_type(sql_type)
             }
 
             // ~keep The `json_build_*` family is `proisstrict = f` in `pg_proc`:
@@ -952,6 +1546,10 @@ impl<'a> Analyzer<'a> {
             }
             "array_position" => TypeInfo::new("int32", true),
             "array_to_string" => TypeInfo::new("string", true),
+            "string_to_array" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("array<string>", self.any_arg_nullable(func, scope))
+            }
             "unnest" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                 let inner = if ti.neutral_type.starts_with("array<") && ti.neutral_type.ends_with('>') {
@@ -969,12 +1567,102 @@ impl<'a> Analyzer<'a> {
             "gen_random_uuid" | "uuid_generate_v4" => TypeInfo::new("uuid", false),
             "nextval" | "currval" | "lastval" | "setval" => TypeInfo::new("int64", false),
             "pg_typeof" => TypeInfo::new("string", false),
+            "set_config" => {
+                self.register_function_arg_types(func, &["string", "string", "bool"]);
+                TypeInfo::new("string", false)
+            }
+            "current_setting" => {
+                self.register_function_arg_types(func, &["string", "bool"]);
+                // With `missing_ok` an unknown setting yields NULL instead of an error; a literal
+                // `false` is the default and keeps the error.
+                let missing_ok = self
+                    .get_function_args(func)
+                    .get(1)
+                    .is_some_and(|arg| !is_false_literal(arg));
+                TypeInfo::new("string", missing_ok)
+            }
+            // ~keep The advisory-lock family takes one bigint key or two int keys. The
+            // `void` ones (acquire, `unlock_all`) are settled per command by
+            // `settle_void_columns`; the `try`/`unlock` ones return a plain boolean.
+            "pg_advisory_lock"
+            | "pg_advisory_lock_shared"
+            | "pg_advisory_xact_lock"
+            | "pg_advisory_xact_lock_shared" => {
+                self.register_advisory_lock_key_types(func);
+                TypeInfo::new(VOID_NEUTRAL_TYPE, false)
+            }
+            "pg_advisory_unlock_all" => TypeInfo::new(VOID_NEUTRAL_TYPE, false),
+            "pg_try_advisory_lock"
+            | "pg_try_advisory_lock_shared"
+            | "pg_try_advisory_xact_lock"
+            | "pg_try_advisory_xact_lock_shared"
+            | "pg_advisory_unlock"
+            | "pg_advisory_unlock_shared" => {
+                self.register_advisory_lock_key_types(func);
+                TypeInfo::new("bool", false)
+            }
 
-            _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
-                let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{func_name}"), ti.nullable)
-            }),
+            // A function the schema declares wins over a built-in of the same name.
+            _ => self
+                .infer_catalog_function_type(func, scope)
+                .or_else(|| self.infer_system_function_type(func, scope, &func_name, first_arg_ti.as_ref()))
+                .unwrap_or_else(|| {
+                    let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                    TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
+                }),
         }
+    }
+
+    /// The type of a PostgreSQL system function, typing its bare placeholder arguments. Every
+    /// argument is analyzed, so an unresolved one fails the call.
+    fn infer_system_function_type(
+        &mut self,
+        func: &ast::Function,
+        scope: &Scope,
+        name: &str,
+        first_arg: Option<&TypeInfo>,
+    ) -> Option<TypeInfo> {
+        let function = self
+            .catalog
+            .has_postgresql_system_catalog()
+            .then(|| system_function(name))
+            .flatten()?;
+        let args = self.get_function_args(func);
+        let neutral_args: Vec<String> = function
+            .args
+            .iter()
+            .map(|sql_type| match *sql_type {
+                "unknown" => "unknown".to_string(),
+                sql_type => sql_type_to_neutral(sql_type, self.catalog).into_owned(),
+            })
+            .collect();
+        let neutral_args: Vec<&str> = neutral_args.iter().map(String::as_str).collect();
+        self.register_function_arg_types(func, &neutral_args);
+        for (arg, sql_type) in args.iter().zip(function.args) {
+            self.note_param_sql_type(arg, Some(sql_type));
+        }
+
+        // The caller inferred the first argument already.
+        let mut any_nullable = first_arg.map_or(!args.is_empty(), |ti| ti.nullable);
+        let is_unresolved = |ti: &TypeInfo| unresolved_type_error(&ti.neutral_type, "", "").is_some();
+        let mut unresolved = first_arg.filter(|ti| is_unresolved(ti)).cloned();
+        for arg in args.iter().skip(1) {
+            let ti = self.infer_expr_type(arg, scope);
+            any_nullable |= ti.nullable;
+            if unresolved.is_none() && is_unresolved(&ti) {
+                unresolved = Some(ti);
+            }
+        }
+        if let Some(unresolved) = unresolved {
+            return Some(TypeInfo::new(unresolved.neutral_type, true));
+        }
+
+        let neutral = sql_type_to_neutral(function.returns, self.catalog).into_owned();
+        let mut ti = TypeInfo::new(neutral, function.nullability.is_nullable(any_nullable));
+        if is_object_identifier_type(function.returns) {
+            ti.sql_type = Some(function.returns.to_string());
+        }
+        Some(ti)
     }
 
     fn infer_catalog_function_type(&mut self, func: &ast::Function, scope: &Scope) -> Option<TypeInfo> {
@@ -1006,11 +1694,12 @@ impl<'a> Analyzer<'a> {
 
         self.register_catalog_function_params(best, &call_arguments);
 
-        Some(match &best.function.return_type {
+        Some(match best.function.return_type() {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => TypeInfo::new(
                 catalog_function_return_neutral(&function_name, sql_type, self.catalog),
                 true,
-            ),
+            )
+            .with_sql_type(internal_value_type(sql_type)),
             FunctionReturn::Table { .. } => TypeInfo::new(UNRESOLVED_EXPR_MARKER, true),
         })
     }
@@ -1022,7 +1711,7 @@ impl<'a> Analyzer<'a> {
     ) {
         for (call_index, declaration_index) in &matched.bindings {
             let expression = call_arguments[*call_index].1;
-            let declaration = &matched.function.arguments[*declaration_index];
+            let declaration = &matched.function.arguments()[*declaration_index];
             if let Expr::Value(value) = expression
                 && let Some(placeholder) = value_is_placeholder(value)
                 && let Some(position) = self.resolve_placeholder_position(placeholder, value.span)
@@ -1031,7 +1720,11 @@ impl<'a> Analyzer<'a> {
                 if declaration.mode == FunctionArgumentMode::Variadic {
                     neutral_type = array_element_type(&neutral_type).unwrap_or(&neutral_type).to_string();
                 }
-                self.register_param(position, declaration.name.clone(), Some(neutral_type), true, None);
+                let nullable = !self.filtering_params.contains(&position);
+                self.register_param(position, declaration.name.clone(), Some(neutral_type), nullable, None);
+                if declaration.mode != FunctionArgumentMode::Variadic {
+                    self.note_param_sql_type(expression, Some(&declaration.sql_type));
+                }
             }
         }
     }
@@ -1055,6 +1748,63 @@ impl<'a> Analyzer<'a> {
         match &func.args {
             ast::FunctionArguments::List(arg_list) => function_arg_exprs(&arg_list.args),
             _ => Vec::new(),
+        }
+    }
+
+    /// Type the placeholder keys of an advisory-lock call: a single key is a
+    /// `bigint`, a pair of keys are two `integer`s.
+    fn register_advisory_lock_key_types(&mut self, func: &ast::Function) {
+        let key_types: &[&str] = if self.get_function_args(func).len() == 2 {
+            &["int32", "int32"]
+        } else {
+            &["int64"]
+        };
+        self.register_function_arg_types(func, key_types);
+    }
+
+    /// Give a bare placeholder argument the type the function signature
+    /// expects. `infer_expr_type` registers a bare `$N` with no type (it has
+    /// nothing to infer from), so `plainto_tsquery('english', $1)` used to
+    /// reach codegen as `unknown` -- the exact shape #300 reports. Values are
+    /// aligned positionally; a trailing variable-arity slot is not modelled,
+    /// which is sufficient for the fixed-signature builtins this is used for.
+    fn register_function_arg_types(&mut self, func: &ast::Function, types: &[&str]) {
+        let signature: Vec<(Option<&str>, &str)> = types.iter().map(|neutral_type| (None, *neutral_type)).collect();
+        self.register_signature_arg_types(func, &signature);
+    }
+
+    /// Type bare placeholder arguments against a function's declared
+    /// `(name, neutral type)` signature, matching a named argument
+    /// (`make_interval(days => $1)`) by its name and a positional one by its
+    /// index. A slot with a name also names the parameter after the argument it
+    /// fills.
+    fn register_signature_arg_types(&mut self, func: &ast::Function, signature: &[(Option<&str>, &str)]) {
+        let ast::FunctionArguments::List(arg_list) = &func.args else {
+            return;
+        };
+        let Some(call_arguments) = catalog_call_arguments_from_args(&arg_list.args) else {
+            return;
+        };
+        for (index, (name, expression)) in call_arguments.into_iter().enumerate() {
+            let slot = match name {
+                Some(name) => signature
+                    .iter()
+                    .find(|(slot_name, _)| *slot_name == Some(name.as_str())),
+                None => signature.get(index),
+            };
+            if let Some((slot_name, neutral_type)) = slot
+                && let Expr::Value(vws) = strip_nesting(expression)
+                && let Some(placeholder) = value_is_placeholder(vws)
+                && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
+            {
+                self.register_param(
+                    position,
+                    slot_name.map(str::to_string),
+                    Some((*neutral_type).to_string()),
+                    false,
+                    None,
+                );
+            }
         }
     }
 
@@ -1420,7 +2170,7 @@ pub(super) fn match_catalog_function<'a>(
     catalog: &crate::catalog::Catalog,
 ) -> Option<CatalogFunctionMatch<'a>> {
     let declaration_indices = function
-        .arguments
+        .arguments()
         .iter()
         .enumerate()
         .filter(|(_, argument)| argument.mode != FunctionArgumentMode::Out)
@@ -1429,8 +2179,8 @@ pub(super) fn match_catalog_function<'a>(
     let variadic = declaration_indices
         .last()
         .copied()
-        .filter(|index| function.arguments[*index].mode == FunctionArgumentMode::Variadic);
-    let mut used = vec![false; function.arguments.len()];
+        .filter(|index| function.arguments()[*index].mode == FunctionArgumentMode::Variadic);
+    let mut used = vec![false; function.arguments().len()];
     let mut next_positional = 0usize;
     let mut bindings = Vec::with_capacity(call_arguments.len());
     for (call_index, (name, _)) in call_arguments.iter().enumerate() {
@@ -1438,7 +2188,7 @@ pub(super) fn match_catalog_function<'a>(
             declaration_indices
                 .iter()
                 .copied()
-                .find(|index| !used[*index] && function.arguments[*index].name.as_deref() == Some(name.as_str()))?
+                .find(|index| !used[*index] && function.arguments()[*index].name.as_deref() == Some(name.as_str()))?
         } else if next_positional < declaration_indices.len() {
             let index = declaration_indices[next_positional];
             if Some(index) != variadic {
@@ -1456,8 +2206,8 @@ pub(super) fn match_catalog_function<'a>(
     }
     if declaration_indices.iter().copied().any(|index| {
         !used[index]
-            && function.arguments[index].mode != FunctionArgumentMode::Variadic
-            && !function.arguments[index].has_default
+            && function.arguments()[index].mode != FunctionArgumentMode::Variadic
+            && !function.arguments()[index].has_default
     }) {
         return None;
     }
@@ -1469,7 +2219,7 @@ pub(super) fn match_catalog_function<'a>(
         if actual == "unknown" {
             continue;
         }
-        let declaration = &function.arguments[*declaration_index];
+        let declaration = &function.arguments()[*declaration_index];
         let declared = sql_type_to_neutral(&declaration.sql_type, catalog);
         let declared = if declaration.mode == FunctionArgumentMode::Variadic {
             array_element_type(&declared).unwrap_or(&declared)
@@ -1498,8 +2248,26 @@ pub(super) fn match_catalog_function<'a>(
     })
 }
 
-fn array_element_type(neutral_type: &str) -> Option<&str> {
+pub(super) fn array_element_type(neutral_type: &str) -> Option<&str> {
     neutral_type.strip_prefix("array<")?.strip_suffix('>')
+}
+
+fn internal_type_of(ti: &TypeInfo) -> Option<String> {
+    ti.sql_type.as_deref().and_then(internal_value_type)
+}
+
+/// The type of an array of `element`, when `element` has an internal type that is not one.
+fn array_of_internal(element: &TypeInfo) -> Option<String> {
+    internal_type_of(element)
+        .filter(|sql_type| !sql_type.ends_with("[]"))
+        .map(|sql_type| format!("{sql_type}[]"))
+}
+
+/// The internal type of a result taken from one of `arms`: PostgreSQL resolves an object
+/// identifier over the other numeric types, and rejects `"char"` or `pg_node_tree` beside a type
+/// it has to give way to.
+pub(super) fn shared_internal_type<'a>(arms: impl IntoIterator<Item = &'a TypeInfo>) -> Option<String> {
+    arms.into_iter().find_map(internal_type_of)
 }
 
 fn sql_array_element_type(sql_type: &str) -> Option<&str> {
@@ -1566,9 +2334,7 @@ fn catalog_has_nested_aggregates(catalog: &crate::catalog::Catalog) -> bool {
     if catalog.dialect() != SqlDialect::PostgreSQL {
         return false;
     }
-    catalog
-        .engine()
-        .is_none_or(|engine| matches!(engine, "postgresql" | "postgres" | "pg" | "cockroachdb" | "crdb"))
+    catalog.engine().is_none_or(crate::dialect::is_postgresql_engine)
 }
 
 /// The string value of a `key` argument in `json_build_object('key', ...)`,
@@ -1665,13 +2431,13 @@ pub(super) enum FuncArgShape {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::ast::{
         Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
         NullTreatment, ObjectName, ObjectNamePart, Value, ValueWithSpan, WildcardAdditionalOptions, WindowFrame,
         WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
     };
     use sqlparser::tokenizer::Span;
+    use std::rc::Rc;
 
     fn empty_catalog() -> Catalog {
         Catalog::from_ddl(&[]).unwrap()
@@ -1682,16 +2448,7 @@ mod tests {
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn empty_scope() -> Scope {
@@ -1821,12 +2578,12 @@ mod tests {
     /// real neutral type instead of always resolving to `int64`).
     fn scope_with_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, false)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, false)],
+                false,
+            )],
         }
     }
 
@@ -1835,12 +2592,12 @@ mod tests {
     /// can be NULL.
     fn scope_with_nullable_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, true)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, true)],
+                false,
+            )],
         }
     }
 
@@ -2318,6 +3075,83 @@ mod tests {
     }
 
     #[test]
+    fn test_set_config_returns_non_nullable_string() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func(
+            "set_config",
+            vec![string_literal("lock_timeout"), string_literal("5s"), int_literal()],
+        );
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(!ti.nullable);
+    }
+
+    #[test]
+    fn test_current_setting_is_non_nullable_without_missing_ok() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func("current_setting", vec![string_literal("lock_timeout")]);
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(!ti.nullable);
+    }
+
+    #[test]
+    fn test_current_setting_with_missing_ok_is_nullable() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func("current_setting", vec![string_literal("app.tenant"), int_literal()]);
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(ti.nullable);
+    }
+
+    #[test]
+    fn test_advisory_lock_functions_return_the_documented_type() {
+        const VOID: &[&str] = &[
+            "pg_advisory_lock",
+            "pg_advisory_lock_shared",
+            "pg_advisory_xact_lock",
+            "pg_advisory_xact_lock_shared",
+        ];
+        const BOOLEAN: &[&str] = &[
+            "pg_try_advisory_lock",
+            "pg_try_advisory_lock_shared",
+            "pg_try_advisory_xact_lock",
+            "pg_try_advisory_xact_lock_shared",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_shared",
+        ];
+        let catalog = empty_catalog();
+        let scope = empty_scope();
+        let expected = VOID
+            .iter()
+            .map(|name| (*name, "void"))
+            .chain(BOOLEAN.iter().map(|name| (*name, "bool")));
+        for (name, neutral_type) in expected {
+            for args in [vec![int_literal()], vec![int_literal(), int_literal()]] {
+                let mut analyzer = make_analyzer(&catalog);
+                let ti = analyzer.infer_function_type(&make_func(name, args), &scope);
+                assert_eq!(ti.neutral_type, neutral_type, "{name}");
+                assert!(!ti.nullable, "{name} never returns NULL");
+            }
+        }
+    }
+
+    #[test]
+    fn test_advisory_unlock_all_returns_non_nullable_void() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let ti = analyzer.infer_function_type(&make_no_arg_func("pg_advisory_unlock_all"), &empty_scope());
+        assert_eq!(ti.neutral_type, "void");
+        assert!(!ti.nullable);
+    }
+
+    #[test]
     fn test_gen_random_uuid() {
         let catalog = empty_catalog();
         let mut analyzer = make_analyzer(&catalog);
@@ -2615,15 +3449,15 @@ mod tests {
     /// shape can express.
     fn scope_with_relation_columns(alias: &str, columns: Vec<(&str, &str, bool)>, nullable_from_join: bool) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: alias.to_string(),
-                columns: columns
+            sources: vec![ScopeSource::new(
+                alias,
+                alias,
+                columns
                     .into_iter()
                     .map(|(name, neutral_type, base_nullable)| ScopeColumn::new(name, neutral_type, base_nullable))
                     .collect(),
                 nullable_from_join,
-            }],
+            )],
         }
     }
 
@@ -2945,12 +3779,12 @@ mod tests {
         let catalog = empty_catalog();
         let mut analyzer = make_analyzer(&catalog);
         let mut scope = scope_with_relation_columns("o", vec![("id", "int64", false)], true);
-        scope.sources.push(ScopeSource {
-            alias: "c".to_string(),
-            table_name: "customers".to_string(),
-            columns: vec![ScopeColumn::new("id", "int64", false)],
-            nullable_from_join: false,
-        });
+        scope.sources.push(ScopeSource::new(
+            "c",
+            "customers",
+            vec![ScopeColumn::new("id", "int64", false)],
+            false,
+        ));
         let func = with_filter(
             make_func_with_arg_exprs("json_agg", vec![qualified_wildcard("o")]),
             Expr::IsNotNull(Box::new(qualified_col("c", "id"))),
@@ -3278,12 +4112,51 @@ mod tests {
 
     fn scope_with_source_alias(alias: &str, table_name: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: table_name.to_string(),
-                columns: vec![ScopeColumn::new("id", "int64", false)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                alias,
+                table_name,
+                vec![ScopeColumn::new("id", "int64", false)],
+                false,
+            )],
         }
+    }
+
+    /// #300: full-text search, jsonpath and set/array builtins that used to
+    /// fall through to `UNKNOWN_FUNCTION`.
+    #[test]
+    fn test_postgres_builtins_have_neutral_types() {
+        let catalog = empty_catalog();
+        for (fname, expected) in [
+            ("to_tsvector", "string"),
+            ("to_tsquery", "string"),
+            ("plainto_tsquery", "string"),
+            ("websearch_to_tsquery", "string"),
+            ("setweight", "string"),
+            ("ts_rank", "float32"),
+            ("ts_rank_cd", "float32"),
+            ("jsonb_path_query", "json"),
+            ("jsonb_path_query_first", "json"),
+            ("jsonb_path_exists", "bool"),
+            ("jsonb_array_elements_text", "string"),
+            ("jsonb_array_elements", "json"),
+            ("string_to_array", "array<string>"),
+        ] {
+            let mut analyzer = make_analyzer(&catalog);
+            let func = make_func(fname, vec![col_expr("c"), col_expr("d")]);
+            let ti = analyzer.infer_function_type(&func, &scope_with_column("string"));
+            assert_eq!(ti.neutral_type, expected, "{fname} return type");
+        }
+    }
+
+    /// #300: `generate_series` in a select list widens the same way its FROM
+    /// handler does instead of falling through to `UNKNOWN_FUNCTION`.
+    #[test]
+    fn test_generate_series_in_select_list_widens_arguments() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let func = make_func("generate_series", vec![int_literal(), int_literal()]);
+        let ti = analyzer.infer_function_type(&func, &empty_scope());
+        assert_eq!(ti.neutral_type, "int32");
+        assert!(!ti.nullable);
     }
 }

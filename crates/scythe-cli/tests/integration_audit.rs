@@ -10,6 +10,10 @@
 
 use std::io::Write;
 
+use sqlparser::ast::Statement;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
+
 use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
@@ -21,29 +25,42 @@ use scythe_lint::{
     extract_cwe, load_rules_from_file, register_user_rules,
 };
 
+/// Parse `sql` statement by statement, as `scythe audit` does, returning each
+/// statement with the byte offset at which it starts. `None` when a statement
+/// does not parse. The fixtures are ASCII, so a column is a byte offset.
+fn parse_with_starts(dialect: &SqlDialect, sql: &str) -> Option<(Vec<Statement>, Vec<usize>)> {
+    let parser_dialect = dialect.to_sqlparser_dialect();
+    let mut parser = Parser::new(parser_dialect.as_ref()).try_with_sql(sql).ok()?;
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(offset, _)| offset + 1))
+        .collect();
+    let mut statements = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        while parser.consume_token(&Token::SemiColon) {}
+        let location = parser.peek_token_ref().span.start;
+        if parser.peek_token_ref().token == Token::EOF {
+            return Some((statements, starts));
+        }
+        starts.push(line_starts[location.line as usize - 1] + location.column as usize - 1);
+        statements.push(parser.parse_statement().ok()?);
+    }
+}
+
 fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, registry: &RuleRegistry) -> Vec<Finding> {
     let rules = registry.active_rules();
-    let suppressions = SuppressionSet::parse(sql);
 
-    let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = match sqlparser::parser::Parser::parse_sql(parser_dialect.as_ref(), sql) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+    let Some((statements, starts)) = parse_with_starts(dialect, sql) else {
+        return Vec::new();
     };
+    let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
 
     let empty_annotations = Annotations::default();
     let empty_analyzed = AnalyzedQuery::default();
     let mut findings = Vec::new();
 
     for (stmt_idx, stmt) in statements.iter().enumerate() {
-        let ctx = LintContext {
-            sql,
-            stmt,
-            analyzed: &empty_analyzed,
-            catalog,
-            annotations: &empty_annotations,
-            dialect: *dialect,
-        };
+        let ctx = LintContext::new(sql, stmt, &empty_analyzed, catalog, &empty_annotations, *dialect);
         for (rule, severity) in &rules {
             if !matches!(rule.category(), RuleCategory::Security | RuleCategory::Migration) {
                 continue;
@@ -66,6 +83,7 @@ fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, reg
                     column: None,
                     cwe: extract_cwe(rule.description()),
                     source: Some("audit".to_string()),
+                    properties: Default::default(),
                 });
             }
         }
@@ -292,6 +310,28 @@ fn malformed_extra_rules_file_returns_error_with_path() {
     assert!(
         msg.contains("bad.toml") || msg.contains(bad_path.to_str().unwrap()),
         "error message should reference the offending path; got: {msg}"
+    );
+}
+
+#[test]
+fn builtin_session_mutation_fires_on_reset_session_authorization() {
+    let catalog = Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog");
+    let findings = run_rules(
+        "reset.sql",
+        "RESET SESSION AUTHORIZATION;",
+        &SqlDialect::PostgreSQL,
+        &catalog,
+        &default_registry(),
+    );
+    let messages: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.rule_id == "SC-SEC11")
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 1, "{findings:#?}");
+    assert!(
+        messages[0].starts_with("RESET SESSION AUTHORIZATION to default"),
+        "{messages:?}"
     );
 }
 

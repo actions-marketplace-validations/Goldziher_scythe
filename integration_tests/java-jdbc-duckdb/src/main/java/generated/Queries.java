@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=java-jdbc engine=duckdb schema=sch2:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=java-jdbc engine=duckdb schema=sch3:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
 package generated;
 
 import java.math.BigDecimal;
@@ -144,7 +144,7 @@ public static void createUser(Connection conn, @Nonnull String name, @Nullable S
     }
 }
 
-public static void updateUserEmail(Connection conn, @Nonnull String email, int id) throws SQLException {
+public static void updateUserEmail(Connection conn, @Nullable String email, int id) throws SQLException {
     try (var ps = conn.prepareStatement("UPDATE users SET email = ? WHERE id = ?")) {
         ps.setString(1, email);
         ps.setInt(2, id);

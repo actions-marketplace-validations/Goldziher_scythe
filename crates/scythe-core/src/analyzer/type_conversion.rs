@@ -136,6 +136,9 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
         "boolean" | "bool" => Cow::Borrowed("bool"),
 
         "bytea" => Cow::Borrowed("bytes"),
+        // ~keep Object identifiers are unsigned 32-bit; int64 holds every value.
+        "oid" | "regclass" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regtype" | "regnamespace"
+        | "regrole" | "regcollation" | "xid" | "cid" => Cow::Borrowed("int64"),
         "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" | "bfile" => Cow::Borrowed("bytes"),
 
         "uuid" | "uniqueidentifier" => Cow::Borrowed("uuid"),
@@ -195,9 +198,108 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
             if catalog.get_composite(&normalized).is_some() {
                 return Cow::Owned(format!("composite::{}", normalized));
             }
+            if catalog.dialect() == SqlDialect::PostgreSQL
+                && let Some(neutral) = postgres_catalog_type_to_neutral(&normalized)
+            {
+                return Cow::Borrowed(neutral);
+            }
             Cow::Owned(normalized.to_string())
         }
     }
+}
+
+/// The `citext` type that `sql_type` is, through any domain, spelled as the schema declares it
+/// (`ext.citext`, `citext[]`). A text argument compares case-sensitively with such a column, so
+/// codegen has to cast it.
+pub(super) fn citext_type_of(sql_type: &str, catalog: &Catalog) -> Option<String> {
+    let (element, array) = sql_type
+        .strip_suffix("[]")
+        .map_or((sql_type, ""), |element| (element, "[]"));
+    if let Some(base) = catalog.get_domain_base_type(element) {
+        let base = citext_type_of(base, catalog)?;
+        return Some(if base.ends_with("[]") {
+            base
+        } else {
+            format!("{base}{array}")
+        });
+    }
+    if !is_citext_name(element) {
+        return None;
+    }
+    // ~keep The extension's schema need not be on the `search_path` the query runs with.
+    Some(match catalog.citext_schema() {
+        Some(schema) if !element.contains('.') => format!("{schema}.{sql_type}"),
+        _ => sql_type.to_string(),
+    })
+}
+
+/// Whether `sql_type` names `citext` itself, or an array of it.
+pub(super) fn is_citext_name(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    let name = element.rsplit('.').next().unwrap_or(element);
+    name.trim_matches('"').eq_ignore_ascii_case("citext")
+}
+
+/// The types only PostgreSQL's system catalogs and `information_schema` use. Looked up after the
+/// schema's own domains, enums and composites.
+fn postgres_catalog_type_to_neutral(sql_type: &str) -> Option<&'static str> {
+    Some(match sql_type {
+        "name" | "\"char\"" | "pg_node_tree" | "aclitem" | "anyarray" | "sql_identifier" | "character_data"
+        | "yes_or_no" => "string",
+        "cardinal_number" => "int32",
+        "time_stamp" => "datetime_tz",
+        "oidvector" => "array<int64>",
+        "int2vector" => "array<int16>",
+        _ => return None,
+    })
+}
+
+/// The object identifier types a query can name in a cast, whose values no driver reads as `int64`
+/// without being asked to.
+pub(super) fn is_object_identifier_type(sql_type: &str) -> bool {
+    matches!(
+        sql_type,
+        "oid"
+            | "regclass"
+            | "regproc"
+            | "regprocedure"
+            | "regoper"
+            | "regoperator"
+            | "regtype"
+            | "regnamespace"
+            | "regrole"
+            | "regcollation"
+    )
+}
+
+/// The spelling of `sql_type` when a value of it is one codegen has to check the driver can
+/// read: an object identifier, `xid`, `xid8`, `cid`, `tid`, `"char"`, an array of one, or a
+/// catalog storage type.
+pub(super) fn internal_value_type(sql_type: &str) -> Option<String> {
+    let lower = sql_type.to_lowercase();
+    let name = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+    let element = name.strip_suffix("[]").unwrap_or(name);
+    let internal = is_object_identifier_type(element)
+        || matches!(element, "xid" | "xid8" | "cid" | "tid" | "\"char\"")
+        || matches!(
+            name,
+            "pg_node_tree" | "aclitem[]" | "anyarray" | "oidvector" | "int2vector"
+        );
+    internal.then(|| name.to_string())
+}
+
+/// Whether PostgreSQL types a parameter of `sql_type` as something no driver binds as its neutral
+/// type: an object identifier, `"char"`, or an array of either.
+pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    element == "\"char\"" || is_object_identifier_type(element)
+}
+
+/// Whether a parameter keeps `sql_type` as [`AnalyzedParam::sql_type`](super::AnalyzedParam): an
+/// internal type, or an array whose neutral type also covers another PostgreSQL array type, so that
+/// a cast built from the neutral type alone would name the wrong one.
+pub(super) fn is_recorded_param_type(sql_type: &str) -> bool {
+    matches!(sql_type, "json[]" | "cidr[]" | "macaddr[]") || is_internal_param_type(sql_type)
 }
 
 /// Resolve a width-bearing `BIT(n)` string (as produced by `normalize_data_type`,
@@ -279,6 +381,10 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
         }
         DataType::SmallInt(_) | DataType::Int2(_) => "int16".to_string(),
         DataType::BigInt(_) | DataType::Int8(_) => "int64".to_string(),
+        // MySQL's `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)`, both `BIGINT`.
+        DataType::Signed | DataType::SignedInteger | DataType::Unsigned | DataType::UnsignedInteger => {
+            "int64".to_string()
+        }
         // See the matching comment in `sql_type_to_neutral`: SQLite's `REAL` is always
         // an 8-byte float, unlike PostgreSQL's 4-byte `real`/`float4`.
         DataType::Real | DataType::Float4 if catalog.dialect() == SqlDialect::SQLite => "float64".to_string(),
@@ -374,6 +480,7 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
                 ast::ArrayElemTypeDef::SquareBracket(inner_dt, _) => datatype_to_neutral(inner_dt, catalog),
                 ast::ArrayElemTypeDef::AngleBracket(inner_dt) => datatype_to_neutral(inner_dt, catalog),
                 ast::ArrayElemTypeDef::Parenthesis(inner_dt) => datatype_to_neutral(inner_dt, catalog),
+                ast::ArrayElemTypeDef::ParenthesisNotNull(inner_dt) => datatype_to_neutral(inner_dt, catalog),
                 ast::ArrayElemTypeDef::Qualified(inner_dt, _) => datatype_to_neutral(inner_dt, catalog),
                 ast::ArrayElemTypeDef::None => "unknown".to_string(),
             };
@@ -415,7 +522,12 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
                     0 => "decimal".to_string(),
                     1 => "int64".to_string(),
                     _ => {
-                        let scale_is_nonzero = tokens[1].trim().parse::<i64>().map(|s| s > 0).unwrap_or(true);
+                        let scale_is_nonzero = tokens[1]
+                            .to_string()
+                            .trim()
+                            .parse::<i64>()
+                            .map(|s| s > 0)
+                            .unwrap_or(true);
                         if scale_is_nonzero {
                             "decimal".to_string()
                         } else {
@@ -436,6 +548,10 @@ pub(super) fn datatype_to_neutral(dt: &DataType, catalog: &Catalog) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn number_modifier(n: &str) -> ast::TypeModifier {
+        ast::TypeModifier::Number(n.to_string(), false)
+    }
 
     fn empty_catalog() -> Catalog {
         Catalog::from_ddl(&[]).unwrap()
@@ -650,13 +766,13 @@ mod tests {
     fn test_oracle_number_datatype_custom_scale_aware() {
         let oracle = oracle_catalog();
         let name = ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new("NUMBER"))]);
-        let with_scale = DataType::Custom(name.clone(), vec!["10".to_string(), "2".to_string()]);
+        let with_scale = DataType::Custom(name.clone(), vec![number_modifier("10"), number_modifier("2")]);
         assert_eq!(datatype_to_neutral(&with_scale, &oracle), "decimal");
 
-        let zero_scale = DataType::Custom(name.clone(), vec!["10".to_string(), "0".to_string()]);
+        let zero_scale = DataType::Custom(name.clone(), vec![number_modifier("10"), number_modifier("0")]);
         assert_eq!(datatype_to_neutral(&zero_scale, &oracle), "int64");
 
-        let precision_only = DataType::Custom(name.clone(), vec!["10".to_string()]);
+        let precision_only = DataType::Custom(name.clone(), vec![number_modifier("10")]);
         assert_eq!(datatype_to_neutral(&precision_only, &oracle), "int64");
 
         // ~keep Bare `NUMBER` (no tokens at all) is Oracle's "floating" type, which can

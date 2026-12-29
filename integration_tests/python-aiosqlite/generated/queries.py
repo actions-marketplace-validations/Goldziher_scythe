@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-aiosqlite engine=sqlite schema=sch2:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-aiosqlite engine=sqlite schema=sch3:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325  # noqa: E501
 from dataclasses import dataclass
 from enum import Enum  # noqa: F401
 
@@ -110,7 +110,7 @@ async def create_user(conn: aiosqlite.Connection, *, name: str, email: str | Non
     await conn.execute("""INSERT INTO users (name, email, status) VALUES (?, ?, ?)""", (name, email, status))
 
 
-async def update_user_email(conn: aiosqlite.Connection, *, email: str, id: int) -> None:
+async def update_user_email(conn: aiosqlite.Connection, *, email: str | None, id: int) -> None:
     """Execute UpdateUserEmail query."""
     await conn.execute("""UPDATE users SET email = ? WHERE id = ?""", (email, id))
 

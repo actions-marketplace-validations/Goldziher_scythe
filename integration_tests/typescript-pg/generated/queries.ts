@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-pg engine=postgresql schema=sch2:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 import type { PoolClient } from "pg";
 
 
@@ -9,317 +9,6 @@ export const UserStatusValues = {
 } as const;
 
 export type UserStatus = typeof UserStatusValues[keyof typeof UserStatusValues];
-
-/** JSON object produced for get_user_as_json_row_payload. */
-export interface GetUserAsJsonRowPayload {
-	id: number;
-	name: string;
-	email: string | null;
-	status: UserStatus;
-	secondary_status: UserStatus | null;
-	address: UserAddressJson | null;
-	created_at: string;
-}
-
-/** JSON object produced for get_users_as_json_row_payload. */
-export interface GetUsersAsJsonRowPayload {
-	id: number;
-	name: string;
-	email: string | null;
-	status: UserStatus;
-	secondary_status: UserStatus | null;
-	address: UserAddressJson | null;
-	created_at: string;
-}
-
-/** JSON object produced for get_user_orders_as_json_row_payload. */
-export interface GetUserOrdersAsJsonRowPayload {
-	id: number;
-	user_id: number;
-	total: number;
-	weight_kg: number | null;
-	notes: string | null;
-	created_at: string;
-}
-
-/** Row type for CreateOrder queries. */
-export interface CreateOrderRow {
-	id: number;
-	user_id: number;
-	total: string;
-	notes: string | null;
-	created_at: Date;
-}
-
-/** Fetch a single CreateOrderRow. */
-export async function createOrder(
-	client: PoolClient,
-	user_id: number,
-	total: string,
-	notes: string | null,
-): Promise<CreateOrderRow> {
-	const { rows } = await client.query<CreateOrderRow>(
-		`INSERT INTO orders (user_id, total, notes) VALUES ($1, $2, $3) RETURNING id, user_id, total, notes, created_at`,
-		[user_id, total, notes],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: CreateOrder");
-	}
-	return row;
-}
-
-/** Row type for GetOrdersByUser queries. */
-export interface GetOrdersByUserRow {
-	id: number;
-	total: string;
-	notes: string | null;
-	created_at: Date;
-}
-
-/** Fetch all GetOrdersByUserRow rows. */
-export async function getOrdersByUser(
-	client: PoolClient,
-	user_id: number,
-): Promise<GetOrdersByUserRow[]> {
-	const { rows } = await client.query<GetOrdersByUserRow>(
-		`SELECT id, total, notes, created_at FROM orders WHERE user_id = $1 ORDER BY created_at DESC`,
-		[user_id],
-	);
-	return rows;
-}
-
-/** Row type for GetOrderTotal queries. */
-export interface GetOrderTotalRow {
-	total_sum: string | null;
-}
-
-/** Fetch a single GetOrderTotalRow. */
-export async function getOrderTotal(
-	client: PoolClient,
-	user_id: number,
-): Promise<GetOrderTotalRow> {
-	const { rows } = await client.query<GetOrderTotalRow>(
-		`SELECT SUM(total) AS total_sum FROM orders WHERE user_id = $1`,
-		[user_id],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: GetOrderTotal");
-	}
-	return row;
-}
-
-/** Row type for GetOrderWeightTotal queries. */
-export interface GetOrderWeightTotalRow {
-	weight_total: number | null;
-}
-
-/** Fetch a single GetOrderWeightTotalRow. */
-export async function getOrderWeightTotal(
-	client: PoolClient,
-	user_id: number,
-): Promise<GetOrderWeightTotalRow> {
-	const { rows } = await client.query<GetOrderWeightTotalRow>(
-		`SELECT SUM(weight_kg) AS weight_total FROM orders WHERE user_id = $1`,
-		[user_id],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: GetOrderWeightTotal");
-	}
-	return row;
-}
-
-/** Execute a query and return the number of affected rows. */
-export async function deleteOrdersByUser(
-	client: PoolClient,
-	user_id: number,
-): Promise<number> {
-	const result = await client.query(
-		`DELETE FROM orders WHERE user_id = $1`,
-		[user_id],
-	);
-	return result.rowCount ?? 0;
-}
-
-/** Row type for GetUserById queries. */
-export interface GetUserByIdRow {
-	id: number;
-	name: string;
-	email: string | null;
-	status: UserStatus;
-	created_at: Date;
-}
-
-/** Fetch a single GetUserByIdRow. */
-export async function getUserById(
-	client: PoolClient,
-	id: number,
-): Promise<GetUserByIdRow> {
-	const { rows } = await client.query<GetUserByIdRow>(
-		`SELECT id, name, email, status, created_at FROM users WHERE id = $1`,
-		[id],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: GetUserById");
-	}
-	return row;
-}
-
-/** Row type for ListActiveUsers queries. */
-export interface ListActiveUsersRow {
-	id: number;
-	name: string;
-	email: string | null;
-}
-
-/** Fetch all ListActiveUsersRow rows. */
-export async function listActiveUsers(
-	client: PoolClient,
-	status: UserStatus,
-): Promise<ListActiveUsersRow[]> {
-	const { rows } = await client.query<ListActiveUsersRow>(
-		`SELECT id, name, email FROM users WHERE status = $1`,
-		[status],
-	);
-	return rows;
-}
-
-/** Row type for CreateUser queries. */
-export interface CreateUserRow {
-	id: number;
-	name: string;
-	email: string | null;
-	status: UserStatus;
-	created_at: Date;
-}
-
-/** Fetch a single CreateUserRow. */
-export async function createUser(
-	client: PoolClient,
-	name: string,
-	email: string | null,
-	status: UserStatus,
-): Promise<CreateUserRow> {
-	const { rows } = await client.query<CreateUserRow>(
-		`INSERT INTO users (name, email, status) VALUES ($1, $2, $3) RETURNING id, name, email, status, created_at`,
-		[name, email, status],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: CreateUser");
-	}
-	return row;
-}
-
-/** Execute a query returning no rows. */
-export async function updateUserEmail(
-	client: PoolClient,
-	email: string,
-	id: number,
-): Promise<void> {
-	await client.query(
-		`UPDATE users SET email = $1 WHERE id = $2`,
-		[email, id],
-	);
-}
-
-/** Execute a query returning no rows. */
-export async function deleteUser(
-	client: PoolClient,
-	id: number,
-): Promise<void> {
-	await client.query(`DELETE FROM users WHERE id = $1`, [id]);
-}
-
-/** Row type for GetUserOrders queries. */
-export interface GetUserOrdersRow {
-	id: number;
-	name: string;
-	total: string | null;
-	notes: string | null;
-}
-
-/** Fetch all GetUserOrdersRow rows. */
-export async function getUserOrders(
-	client: PoolClient,
-	status: UserStatus,
-): Promise<GetUserOrdersRow[]> {
-	const { rows } = await client.query<GetUserOrdersRow>(
-		`SELECT u.id, u.name, o.total, o.notes
-FROM users u
-LEFT JOIN orders o ON u.id = o.user_id
-WHERE u.status = $1`,
-		[status],
-	);
-	return rows;
-}
-
-/** Row type for CountUsersByStatus queries. */
-export interface CountUsersByStatusRow {
-	status: UserStatus;
-	user_count: number;
-}
-
-/** Fetch a single CountUsersByStatusRow. */
-export async function countUsersByStatus(
-	client: PoolClient,
-	status: UserStatus,
-): Promise<CountUsersByStatusRow> {
-	const { rows } = await client.query<CountUsersByStatusRow>(
-		`SELECT status, COUNT(*) AS user_count FROM users GROUP BY status HAVING status = $1`,
-		[status],
-	);
-	const row = rows[0];
-	if (row === undefined) {
-		throw new Error("no row found for query: CountUsersByStatus");
-	}
-	return row;
-}
-
-/** Row type for GetUserWithTags queries. */
-export interface GetUserWithTagsRow {
-	id: number;
-	name: string;
-	tag_name: string;
-}
-
-/** Fetch all GetUserWithTagsRow rows. */
-export async function getUserWithTags(
-	client: PoolClient,
-	id: number,
-): Promise<GetUserWithTagsRow[]> {
-	const { rows } = await client.query<GetUserWithTagsRow>(
-		`SELECT u.id, u.name, t.name AS tag_name
-FROM users u
-INNER JOIN user_tags ut ON u.id = ut.user_id
-INNER JOIN tags t ON ut.tag_id = t.id
-WHERE u.id = $1`,
-		[id],
-	);
-	return rows;
-}
-
-/** Row type for SearchUsers queries. */
-export interface SearchUsersRow {
-	id: number;
-	name: string;
-	email: string | null;
-}
-
-/** Fetch all SearchUsersRow rows. */
-export async function searchUsers(
-	client: PoolClient,
-	name: string,
-): Promise<SearchUsersRow[]> {
-	const { rows } = await client.query<SearchUsersRow>(
-		`SELECT id, name, email FROM users WHERE name LIKE $1`,
-		[name],
-	);
-	return rows;
-}
 
 /** Composite type user_address. */
 export interface UserAddress {
@@ -394,15 +83,21 @@ function parseUserAddressFields(text: string): (string | null)[] {
 	return fields;
 }
 
-function encodeUserAddress(value: UserAddress | null): string | null {
+export function encodeUserAddress(value: UserAddress | null): string | null {
 	if (value === null) return null;
-	const encode = (field: unknown): string => {
+	const text = (field: unknown, length?: number): string => {
+		if (!(field instanceof Date)) return String(field);
+		if (length === undefined) return field.toISOString();
+		// `timestamp` and `date` hold the local wall clock, as the driver reads and binds them.
+		return new Date(field.getTime() - field.getTimezoneOffset() * 60000).toISOString().slice(0, length);
+	};
+	const encode = (field: unknown, length?: number): string => {
 		if (field === null || field === undefined) return "";
-		const text = String(field);
-		if (text === "" || /[(),\"\\\s]/.test(text)) {
-			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
+		const raw = text(field, length);
+		if (raw === "" || /[(),\"\\\s]/.test(raw)) {
+			return `"${raw.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
 		}
-		return text;
+		return raw;
 	};
 	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
 }
@@ -414,6 +109,498 @@ export interface UserAddressJson {
 	zip: string | null;
 }
 
+/** JSON object produced for get_user_as_json_row_payload. */
+export interface GetUserAsJsonRowPayload {
+	id: number;
+	name: string;
+	email: string | null;
+	status: UserStatus;
+	secondary_status: UserStatus | null;
+	address: UserAddressJson | null;
+	created_at: string;
+}
+
+/** JSON object produced for get_users_as_json_row_payload. */
+export interface GetUsersAsJsonRowPayload {
+	id: number;
+	name: string;
+	email: string | null;
+	status: UserStatus;
+	secondary_status: UserStatus | null;
+	address: UserAddressJson | null;
+	created_at: string;
+}
+
+/** JSON object produced for get_user_orders_as_json_row_payload. */
+export interface GetUserOrdersAsJsonRowPayload {
+	id: number;
+	user_id: number;
+	total: number;
+	weight_kg: number | null;
+	notes: string | null;
+	created_at: string;
+}
+
+/** Row type for ListUserIdsByIds queries. */
+export interface ListUserIdsByIdsRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByIdsRow rows. */
+export async function listUserIdsByIds(
+	client: Pick<PoolClient, "query">,
+	ids: ReadonlyArray<number>,
+): Promise<ListUserIdsByIdsRow[]> {
+	const { rows } = await client.query<ListUserIdsByIdsRow>(
+		`SELECT id FROM users WHERE id = ANY($1) ORDER BY id`,
+		[ids],
+	);
+	return rows;
+}
+
+/** Row type for ListUserIdsByStatuses queries. */
+export interface ListUserIdsByStatusesRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByStatusesRow rows. */
+export async function listUserIdsByStatuses(
+	client: Pick<PoolClient, "query">,
+	statuses: ReadonlyArray<UserStatus>,
+): Promise<ListUserIdsByStatusesRow[]> {
+	const { rows } = await client.query<ListUserIdsByStatusesRow>(
+		`SELECT id FROM users WHERE status = ANY($1) ORDER BY id`,
+		[statuses],
+	);
+	return rows;
+}
+
+/** Row type for EncodeBigintList queries. */
+export interface EncodeBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeBigintListRow. */
+export async function encodeBigintList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeBigintListRow> {
+	const { rows } = await client.query<EncodeBigintListRow>(
+		`SELECT to_jsonb($1::bigint[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeTextList queries. */
+export interface EncodeTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeTextListRow. */
+export async function encodeTextList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeTextListRow> {
+	const { rows } = await client.query<EncodeTextListRow>(
+		`SELECT to_jsonb($1::text[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeUuidList queries. */
+export interface EncodeUuidListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeUuidListRow. */
+export async function encodeUuidList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeUuidListRow> {
+	const { rows } = await client.query<EncodeUuidListRow>(
+		`SELECT to_jsonb($1::uuid[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeUuidList");
+	}
+	return row;
+}
+
+/** Row type for EncodeStatusList queries. */
+export interface EncodeStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeStatusListRow. */
+export async function encodeStatusList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<UserStatus>,
+): Promise<EncodeStatusListRow> {
+	const { rows } = await client.query<EncodeStatusListRow>(
+		`SELECT to_jsonb($1::user_status[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeStatusList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableBigintList queries. */
+export interface EncodeNullableBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableBigintListRow. */
+export async function encodeNullableBigintList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableBigintListRow> {
+	const { rows } = await client.query<EncodeNullableBigintListRow>(
+		`SELECT to_jsonb($1::bigint[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableTextList queries. */
+export interface EncodeNullableTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableTextListRow. */
+export async function encodeNullableTextList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableTextListRow> {
+	const { rows } = await client.query<EncodeNullableTextListRow>(
+		`SELECT to_jsonb($1::text[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableStatusList queries. */
+export interface EncodeNullableStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableStatusListRow. */
+export async function encodeNullableStatusList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<UserStatus | null>,
+): Promise<EncodeNullableStatusListRow> {
+	const { rows } = await client.query<EncodeNullableStatusListRow>(
+		`SELECT to_jsonb($1::user_status[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableStatusList");
+	}
+	return row;
+}
+
+/** Row type for CreateOrder queries. */
+export interface CreateOrderRow {
+	id: number;
+	user_id: number;
+	total: string;
+	notes: string | null;
+	created_at: Date;
+}
+
+/** Fetch a single CreateOrderRow. */
+export async function createOrder(
+	client: Pick<PoolClient, "query">,
+	user_id: number,
+	total: string,
+	notes: string | null,
+): Promise<CreateOrderRow> {
+	const { rows } = await client.query<CreateOrderRow>(
+		`INSERT INTO orders (user_id, total, notes) VALUES ($1, $2, $3) RETURNING id, user_id, total, notes, created_at`,
+		[user_id, total, notes],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: CreateOrder");
+	}
+	return row;
+}
+
+/** Row type for GetOrdersByUser queries. */
+export interface GetOrdersByUserRow {
+	id: number;
+	total: string;
+	notes: string | null;
+	created_at: Date;
+}
+
+/** Fetch all GetOrdersByUserRow rows. */
+export async function getOrdersByUser(
+	client: Pick<PoolClient, "query">,
+	user_id: number,
+): Promise<GetOrdersByUserRow[]> {
+	const { rows } = await client.query<GetOrdersByUserRow>(
+		`SELECT id, total, notes, created_at FROM orders WHERE user_id = $1 ORDER BY created_at DESC`,
+		[user_id],
+	);
+	return rows;
+}
+
+/** Row type for GetOrderTotal queries. */
+export interface GetOrderTotalRow {
+	total_sum: string | null;
+}
+
+/** Fetch a single GetOrderTotalRow. */
+export async function getOrderTotal(
+	client: Pick<PoolClient, "query">,
+	user_id: number,
+): Promise<GetOrderTotalRow> {
+	const { rows } = await client.query<GetOrderTotalRow>(
+		`SELECT SUM(total) AS total_sum FROM orders WHERE user_id = $1`,
+		[user_id],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: GetOrderTotal");
+	}
+	return row;
+}
+
+/** Row type for GetOrderWeightTotal queries. */
+export interface GetOrderWeightTotalRow {
+	weight_total: number | null;
+}
+
+/** Fetch a single GetOrderWeightTotalRow. */
+export async function getOrderWeightTotal(
+	client: Pick<PoolClient, "query">,
+	user_id: number,
+): Promise<GetOrderWeightTotalRow> {
+	const { rows } = await client.query<GetOrderWeightTotalRow>(
+		`SELECT SUM(weight_kg) AS weight_total FROM orders WHERE user_id = $1`,
+		[user_id],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: GetOrderWeightTotal");
+	}
+	return row;
+}
+
+/** Execute a query and return the number of affected rows. */
+export async function deleteOrdersByUser(
+	client: Pick<PoolClient, "query">,
+	user_id: number,
+): Promise<number> {
+	const result = await client.query(
+		`DELETE FROM orders WHERE user_id = $1`,
+		[user_id],
+	);
+	return result.rowCount ?? 0;
+}
+
+/** Row type for GetUserById queries. */
+export interface GetUserByIdRow {
+	id: number;
+	name: string;
+	email: string | null;
+	status: UserStatus;
+	created_at: Date;
+}
+
+/** Fetch a single GetUserByIdRow. */
+export async function getUserById(
+	client: Pick<PoolClient, "query">,
+	id: number,
+): Promise<GetUserByIdRow> {
+	const { rows } = await client.query<GetUserByIdRow>(
+		`SELECT id, name, email, status, created_at FROM users WHERE id = $1`,
+		[id],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: GetUserById");
+	}
+	return row;
+}
+
+/** Row type for ListActiveUsers queries. */
+export interface ListActiveUsersRow {
+	id: number;
+	name: string;
+	email: string | null;
+}
+
+/** Fetch all ListActiveUsersRow rows. */
+export async function listActiveUsers(
+	client: Pick<PoolClient, "query">,
+	status: UserStatus,
+): Promise<ListActiveUsersRow[]> {
+	const { rows } = await client.query<ListActiveUsersRow>(
+		`SELECT id, name, email FROM users WHERE status = $1`,
+		[status],
+	);
+	return rows;
+}
+
+/** Row type for CreateUser queries. */
+export interface CreateUserRow {
+	id: number;
+	name: string;
+	email: string | null;
+	status: UserStatus;
+	created_at: Date;
+}
+
+/** Fetch a single CreateUserRow. */
+export async function createUser(
+	client: Pick<PoolClient, "query">,
+	name: string,
+	email: string | null,
+	status: UserStatus,
+): Promise<CreateUserRow> {
+	const { rows } = await client.query<CreateUserRow>(
+		`INSERT INTO users (name, email, status) VALUES ($1, $2, $3) RETURNING id, name, email, status, created_at`,
+		[name, email, status],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: CreateUser");
+	}
+	return row;
+}
+
+/** Execute a query returning no rows. */
+export async function updateUserEmail(
+	client: Pick<PoolClient, "query">,
+	email: string | null,
+	id: number,
+): Promise<void> {
+	await client.query(
+		`UPDATE users SET email = $1 WHERE id = $2`,
+		[email, id],
+	);
+}
+
+/** Execute a query returning no rows. */
+export async function deleteUser(
+	client: Pick<PoolClient, "query">,
+	id: number,
+): Promise<void> {
+	await client.query(`DELETE FROM users WHERE id = $1`, [id]);
+}
+
+/** Row type for GetUserOrders queries. */
+export interface GetUserOrdersRow {
+	id: number;
+	name: string;
+	total: string | null;
+	notes: string | null;
+}
+
+/** Fetch all GetUserOrdersRow rows. */
+export async function getUserOrders(
+	client: Pick<PoolClient, "query">,
+	status: UserStatus,
+): Promise<GetUserOrdersRow[]> {
+	const { rows } = await client.query<GetUserOrdersRow>(
+		`SELECT u.id, u.name, o.total, o.notes
+FROM users u
+LEFT JOIN orders o ON u.id = o.user_id
+WHERE u.status = $1`,
+		[status],
+	);
+	return rows;
+}
+
+/** Row type for CountUsersByStatus queries. */
+export interface CountUsersByStatusRow {
+	status: UserStatus;
+	user_count: string;
+}
+
+/** Fetch a single CountUsersByStatusRow. */
+export async function countUsersByStatus(
+	client: Pick<PoolClient, "query">,
+	status: UserStatus,
+): Promise<CountUsersByStatusRow> {
+	const { rows } = await client.query<CountUsersByStatusRow>(
+		`SELECT status, COUNT(*) AS user_count FROM users GROUP BY status HAVING status = $1`,
+		[status],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: CountUsersByStatus");
+	}
+	return row;
+}
+
+/** Row type for GetUserWithTags queries. */
+export interface GetUserWithTagsRow {
+	id: number;
+	name: string;
+	tag_name: string;
+}
+
+/** Fetch all GetUserWithTagsRow rows. */
+export async function getUserWithTags(
+	client: Pick<PoolClient, "query">,
+	id: number,
+): Promise<GetUserWithTagsRow[]> {
+	const { rows } = await client.query<GetUserWithTagsRow>(
+		`SELECT u.id, u.name, t.name AS tag_name
+FROM users u
+INNER JOIN user_tags ut ON u.id = ut.user_id
+INNER JOIN tags t ON ut.tag_id = t.id
+WHERE u.id = $1`,
+		[id],
+	);
+	return rows;
+}
+
+/** Row type for SearchUsers queries. */
+export interface SearchUsersRow {
+	id: number;
+	name: string;
+	email: string | null;
+}
+
+/** Fetch all SearchUsersRow rows. */
+export async function searchUsers(
+	client: Pick<PoolClient, "query">,
+	name: string,
+): Promise<SearchUsersRow[]> {
+	const { rows } = await client.query<SearchUsersRow>(
+		`SELECT id, name, email FROM users WHERE name LIKE $1`,
+		[name],
+	);
+	return rows;
+}
+
 /** Row type for GetUserProfile queries. */
 export interface GetUserProfileRow {
 	id: number;
@@ -423,7 +610,7 @@ export interface GetUserProfileRow {
 
 /** Fetch a single GetUserProfileRow. */
 export async function getUserProfile(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserProfileRow> {
 	const { rows } = await client.query<GetUserProfileRow>(
@@ -447,12 +634,12 @@ export interface RoundTripUserAddressRow {
 
 /** Fetch a single RoundTripUserAddressRow. */
 export async function roundTripUserAddress(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	address: UserAddress | null,
 ): Promise<RoundTripUserAddressRow> {
 	const { rows } = await client.query<RoundTripUserAddressRow>(
 		`INSERT INTO users (name, status, address)
-VALUES ('Composite Parameter Round Trip', 'active', ($1))
+VALUES ('Composite Parameter Round Trip', 'active', ($1::user_address))
 RETURNING address`,
 		[encodeUserAddress(address)],
 	);
@@ -473,7 +660,7 @@ export interface GetUserAsJsonRow {
 
 /** Fetch a single GetUserAsJsonRow. */
 export async function getUserAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserAsJsonRow> {
 	const { rows } = await client.query<GetUserAsJsonRow>(
@@ -494,7 +681,7 @@ export interface GetUsersAsJsonRow {
 
 /** Fetch a single GetUsersAsJsonRow. */
 export async function getUsersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 ): Promise<GetUsersAsJsonRow> {
 	const { rows } = await client.query<GetUsersAsJsonRow>(
 		`SELECT jsonb_agg(u.* ORDER BY u.id) AS payload FROM users u`,
@@ -513,7 +700,7 @@ export interface GetUserOrdersAsJsonRow {
 
 /** Fetch a single GetUserOrdersAsJsonRow. */
 export async function getUserOrdersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserOrdersAsJsonRow> {
 	const { rows } = await client.query<GetUserOrdersAsJsonRow>(

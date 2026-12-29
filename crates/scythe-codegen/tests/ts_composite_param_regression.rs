@@ -62,6 +62,7 @@ fn composite_param_query() -> AnalyzedQuery {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     })
@@ -124,8 +125,8 @@ fn typescript_pg_encodes_a_composite_param_as_postgres_text() {
         "must encode the composite before binding it; got:\n{query_fn}"
     );
     assert!(
-        composite_def.contains("function encodeAddress(value: Address | null): string | null"),
-        "must generate a nullable whole-composite encoder; got:\n{composite_def}"
+        composite_def.contains("export function encodeAddress(value: Address | null): string | null"),
+        "must generate an exported nullable whole-composite encoder (per-file modules import it); got:\n{composite_def}"
     );
     assert!(
         composite_def.contains("replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')"),
@@ -135,6 +136,26 @@ fn typescript_pg_encodes_a_composite_param_as_postgres_text() {
         composite_def.contains("return `(${encode(value.street)},${encode(value.zipCode)})`;"),
         "encoder must interpolate encoded field values; got:\n{composite_def}"
     );
+}
+
+/// `javascript-pg` calls the same encoder, so its module has to declare it, without type syntax.
+#[test]
+fn javascript_pg_declares_the_composite_encoder_its_query_calls() {
+    let backend = get_backend("javascript-pg", "postgresql").expect("javascript-pg supports postgresql");
+    let query = composite_param_query();
+    let composite_def = backend
+        .generate_composite_def(&query.composites[0])
+        .expect("composite definition must be generated");
+
+    assert!(
+        composite_def.contains("export function encodeAddress(value) {"),
+        "expected an untyped encoder; got:\n{composite_def}"
+    );
+    assert!(
+        composite_def.contains("@param {Address | null} value"),
+        "got:\n{composite_def}"
+    );
+    assert!(!composite_def.contains("field: unknown"), "got:\n{composite_def}");
 }
 
 #[test]
@@ -152,8 +173,8 @@ fn typescript_kysely_encodes_a_composite_param_as_postgres_text() {
         "must encode the composite before binding it; got:\n{query_fn}"
     );
     assert!(
-        composite_def.contains("function encodeAddress(value: Address | null): string | null"),
-        "must generate a nullable whole-composite encoder; got:\n{composite_def}"
+        composite_def.contains("export function encodeAddress(value: Address | null): string | null"),
+        "must generate an exported nullable whole-composite encoder (per-file modules import it); got:\n{composite_def}"
     );
     assert!(
         composite_def.contains("return `(${encode(value.street)},${encode(value.zipCode)})`;"),
@@ -214,6 +235,7 @@ fn typescript_postgres_binds_a_composite_field_in_a_multi_param_batch_item() {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         },
         AnalyzedParam {
             name: "home_address".to_string(),
@@ -221,6 +243,7 @@ fn typescript_postgres_binds_a_composite_field_in_a_multi_param_batch_item() {
             nullable: true,
             position: 2,
             source_relation: None,
+            sql_type: None,
         },
     ];
     let result = generate_with_backend(&query, &*backend).expect("codegen must not fail on a composite param");

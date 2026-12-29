@@ -5,36 +5,37 @@
       "triple": "x86_64-unknown-linux-gnu",
       "binary": "scythe",
       "baseline_bytes": 32268576,
-      "observed_bundled_bytes": 63526648,
-      "max_bytes": 70254592
+      "observed_bundled_bytes": 113058416,
+      "max_bytes": 123233672,
+      "measured": true,
+      "provenance": "recorded by the release canary on commit 3245a798, with fat LTO; the increase is the plan/apply and code generation code added for 0.23.0"
     },
     {
       "triple": "aarch64-unknown-linux-gnu",
       "binary": "scythe",
       "baseline_bytes": 28409384,
-      "observed_bundled_bytes": 58015248,
-      "max_bytes": 63963136
-    },
-    {
-      "triple": "x86_64-apple-darwin",
-      "binary": "scythe",
-      "baseline_bytes": 36680176,
-      "observed_bundled_bytes": 74699756,
-      "max_bytes": 82837504
+      "observed_bundled_bytes": 89744096,
+      "max_bytes": 97824768,
+      "measured": true,
+      "provenance": "recorded by the release canary on the manylinux_2_28_aarch64 runner (commit 9abd8987); the increase is the lint, audit, inspect, snapshot and migrate code added since v0.21.1, with no new dependency"
     },
     {
       "triple": "aarch64-apple-darwin",
       "binary": "scythe",
       "baseline_bytes": 34108064,
-      "observed_bundled_bytes": 72854944,
-      "max_bytes": 80740352
+      "observed_bundled_bytes": 90366512,
+      "max_bytes": 98500608,
+      "measured": true,
+      "provenance": "recorded by the release canary on the macOS arm64 runner (commit 9abd8987); the increase is the lint, audit, inspect, snapshot and migrate code added since v0.21.1, with no new dependency"
     },
     {
-      "triple": "x86_64-pc-windows-gnu",
+      "triple": "x86_64-pc-windows-msvc",
       "binary": "scythe.exe",
       "baseline_bytes": 37347840,
-      "observed_bundled_bytes": 68150272,
-      "max_bytes": 75497472
+      "observed_bundled_bytes": 100825088,
+      "max_bytes": 109899776,
+      "measured": true,
+      "provenance": "recorded by the release canary on the windows-latest/msvc runner (commit 9abd8987); the increase is the lint, audit, inspect, snapshot and migrate code added since v0.21.1, with no new dependency"
     }
   ]
 }

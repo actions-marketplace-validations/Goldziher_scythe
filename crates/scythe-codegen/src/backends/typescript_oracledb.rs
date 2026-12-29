@@ -38,7 +38,7 @@ const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-ora
 /// Anything that could have been written unquoted keeps the existing
 /// uppercase behaviour -- which is right for every such column that actually
 /// was, and unchanged for the ones that were not.
-fn oracle_row_key(column: &str) -> String {
+pub(crate) fn oracle_row_key(column: &str) -> String {
     if is_unquoted_oracle_identifier(column) {
         column.to_uppercase()
     } else {
@@ -286,8 +286,14 @@ impl CodegenBackend for TypescriptOracledbBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         // `sql` here goes into a double-quoted JS string, not a template
         // literal, so it needs double-quote escaping.
-        let sql = escape_ts_double_quoted_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = escape_ts_double_quoted_literal(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |n| format!(":{n}"),
         ));
 
@@ -548,12 +554,18 @@ impl CodegenBackend for TypescriptOracledbBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         // Unlike `generate_query_fn` above, this splices `sql` into a
         // backtick template literal, so it needs
         // `escape_ts_template_literal` rather than double-quote escaping.
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |n| format!(":{n}")));
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
+            format!(":{n}")
+        }));
 
         let param_list = params
             .iter()
@@ -697,8 +709,14 @@ impl TypescriptOracledbBackend {
         const CONN_TYPE: &str = "oracledb.Connection";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_double_quoted_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = escape_ts_double_quoted_literal(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |n| format!(":{n}"),
         ));
 
@@ -943,9 +961,15 @@ impl TypescriptOracledbBackend {
         const CONN_TYPE: &str = "oracledb.Connection";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |n| format!(":{n}")));
+        let sql_clean = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
+            format!(":{n}")
+        }));
 
         let sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), CONN_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -1035,6 +1059,7 @@ impl TypescriptOracledbBackend {
 mod tests {
     use super::TypescriptOracledbBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1049,7 +1074,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1385,7 +1410,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1462,7 +1487,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1665,7 +1690,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export async function getUserById(conn) {"),
+            query_fn.contains("export async function getUserById(conn, id) {"),
             "got:\n{query_fn}"
         );
         assert!(

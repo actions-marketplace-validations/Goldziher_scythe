@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=rust-sqlx engine=postgresql schema=sch2:59e0edaa3ac94824 queries=q1:7067fdb0f4886dd1 options=opt1:57af1d7acc85e6c7
+// scythe:provenance v=0.23.0 backend=rust-sqlx engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:7067fdb0f4886dd1 options=opt1:57af1d7acc85e6c7
 #![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
@@ -10,6 +10,14 @@ pub enum UserStatus {
     Inactive,
     #[serde(rename = "banned")]
     Banned,
+}
+
+#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(type_name = "user_address")]
+pub struct UserAddress {
+    pub street: Option<String>,
+    pub city: Option<String>,
+    pub zip: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -54,14 +62,6 @@ pub struct GetUsersWithOrdersRow {
 pub struct GetUsersWithOrdersOuterRow {
     pub id: i32,
     pub orders: Option<sqlx::types::Json<Vec<Option<GetUsersWithOrdersOuterRowOrders>>>>,
-}
-
-#[derive(Debug, Clone, sqlx::Type, serde::Serialize, serde::Deserialize)]
-#[sqlx(type_name = "user_address")]
-pub struct UserAddress {
-    pub street: Option<String>,
-    pub city: Option<String>,
-    pub zip: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

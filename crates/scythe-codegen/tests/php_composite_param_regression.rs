@@ -31,6 +31,7 @@ fn query(command: QueryCommand) -> AnalyzedQuery {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     })
@@ -77,6 +78,23 @@ fn php_postgresql_batches_encode_composite_items() {
         assert!(
             query_fn.contains("$item[0]?->toPgText()"),
             "{backend_name} batch must encode composite items:\n{query_fn}"
+        );
+    }
+}
+
+/// PHPStan rejects `?->` on a value that cannot be null.
+#[test]
+fn php_postgresql_backends_call_non_null_composite_params_directly() {
+    let mut required = query(QueryCommand::Exec);
+    required.params[0].nullable = false;
+    for backend_name in ["php-pdo", "php-amphp"] {
+        let backend = get_backend(backend_name, "postgresql").expect("backend must exist");
+        let result = generate_with_backend(&required, &*backend).expect("query generation must succeed");
+        let query_fn = result.query_fn.expect("exec query must emit a function");
+
+        assert!(
+            query_fn.contains("$home_address->toPgText()"),
+            "{backend_name} must not use the nullsafe operator:\n{query_fn}"
         );
     }
 }

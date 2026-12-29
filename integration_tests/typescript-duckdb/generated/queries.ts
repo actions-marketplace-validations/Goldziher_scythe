@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-duckdb engine=duckdb schema=sch2:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-duckdb engine=duckdb schema=sch3:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
 import type { DuckDBConnection, DuckDBValue } from "@duckdb/node-api";
 
 function firstRow<T>(rows: readonly unknown[]): T | null {
@@ -143,7 +143,7 @@ export async function createUser(
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	conn: DuckDBConnection,
-	email: string,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	const stmt = await conn.prepare(`UPDATE users SET email = $1 WHERE id = $2`);

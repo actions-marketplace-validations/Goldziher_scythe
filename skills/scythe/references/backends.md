@@ -1,6 +1,13 @@
+<!--
+AI-RULEZ :: GENERATED FILE — DO NOT EDIT
+Content-Hash: blake3:39cd00357039003433d2abb05dfdce3fba4e042d5ad3880f91a616b5167176e1
+Source-Hash: blake3:1cc5c40ba474e96b2890e03392499dc001017b900dbb13a7c69029bbaf02b9cc
+Schema-Version: v1
+-->
+
 # Backends Reference
 
-Scythe provides 62 selectable backend names across 10 languages and 10 database engines, implemented by 52 `CodegenBackend` types -- the ten `javascript-*` names are a JSDoc emit mode on the matching TypeScript backend, not separate implementations.
+Scythe provides 62 selectable backend names across 11 language names and 10 database engines, implemented by 52 `CodegenBackend` types -- the ten `javascript-*` names are a JSDoc emit mode on the matching TypeScript backend, not separate implementations.
 
 ## Language Coverage
 
@@ -46,11 +53,11 @@ Use these exact names in `[[sql.gen]] backend = "..."`:
 
 ### MySQL
 
-`rust-sqlx`, `python-aiomysql`, `typescript-mysql2`, `typescript-kysely`, `javascript-mysql2`, `go-database-sql`, `java-jdbc`, `kotlin-jdbc`, `csharp-mysqlconnector`, `elixir-myxql`, `ruby-mysql2`, `ruby-trilogy`, `php-pdo`, `php-amphp`
+`rust-sqlx`, `python-aiomysql`, `typescript-mysql2`, `typescript-kysely`, `javascript-mysql2`, `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `elixir-myxql`, `ruby-mysql2`, `ruby-trilogy`, `php-pdo`, `php-amphp`
 
 ### SQLite
 
-`rust-sqlx`, `python-aiosqlite`, `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-kysely`, `javascript-better-sqlite3`, `javascript-node-sqlite`, `javascript-wasm-sqlite`, `go-database-sql`, `java-jdbc`, `kotlin-jdbc`, `csharp-microsoft-sqlite`, `elixir-exqlite`, `ruby-sqlite3`, `php-pdo`
+`rust-sqlx`, `python-aiosqlite`, `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-kysely`, `javascript-better-sqlite3`, `javascript-node-sqlite`, `javascript-wasm-sqlite`, `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-microsoft-sqlite`, `elixir-exqlite`, `ruby-sqlite3`, `php-pdo`
 
 ### DuckDB
 
@@ -58,21 +65,22 @@ Use these exact names in `[[sql.gen]] backend = "..."`:
 
 ### CockroachDB
 
-`rust-sqlx`, `python-psycopg3`, `typescript-pg`, `go-pgx`, `java-jdbc`, `kotlin-jdbc`, `csharp-npgsql`, `ruby-pg`, `php-pdo`, `php-amphp`, `elixir-postgrex`
+Use the PostgreSQL backend list above. `normalize_engine` maps `cockroachdb` and
+`crdb` to `postgresql`, so backend selection matches PostgreSQL.
 
 ### MSSQL
 
-`rust-tiberius`, `python-pyodbc`, `typescript-mssql`, `typescript-kysely`, `javascript-mssql`, `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-sqlclient`, `ruby-tiny-tds`, `php-pdo`, `elixir-tds`
+`rust-tiberius`, `python-pyodbc`, `typescript-mssql`, `typescript-kysely`, `javascript-mssql`, `go-database-sql`, `java-jdbc`, `kotlin-jdbc`, `csharp-sqlclient`, `ruby-tiny-tds`, `php-pdo`, `elixir-tds`
 
 ### Oracle
 
-`rust-sibyl`, `python-oracledb`, `typescript-oracledb`, `javascript-oracledb`, `go-godror`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-oracle`, `ruby-oci8`, `elixir-jamdb`
+`rust-sibyl`, `python-oracledb`, `typescript-oracledb`, `javascript-oracledb`, `go-godror`, `java-jdbc`, `kotlin-jdbc`, `csharp-oracle`, `ruby-oci8`, `elixir-jamdb`
 
 `php-pdo` does not support Oracle.
 
 ### MariaDB
 
-`rust-sqlx`, `python-aiomysql`, `typescript-mysql2`, `typescript-kysely`, `javascript-mysql2`, `go-database-sql`, `java-jdbc`, `kotlin-jdbc`, `csharp-mysqlconnector`, `elixir-myxql`, `ruby-mysql2`, `ruby-trilogy`, `php-pdo`, `php-amphp`
+`rust-sqlx`, `python-aiomysql`, `typescript-mysql2`, `typescript-kysely`, `javascript-mysql2`, `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `elixir-myxql`, `ruby-mysql2`, `ruby-trilogy`, `php-pdo`, `php-amphp`
 
 ### Redshift
 
@@ -107,6 +115,23 @@ backend = "typescript-pg"
 output = "src/generated/types"
 row_type = "zod"
 structs_only = "true"
+```
+
+## TypeScript Options
+
+- `bigint` (`typescript-pg`, `javascript-pg`): `string` (default), `number` or `bigint`. For `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up, or `int8` values stay strings.
+- `zod_parse` (`typescript-pg` only): `"true"` returns `Schema.parse(row)`; requires `row_type = "zod"`.
+- `output_layout` (TypeScript backends, not `javascript-*`): `single` (default) or `per_file`, one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to, and `scythe generate` deletes such stale modules (only files with a matching scythe provenance header).
+- `json_types_import` (TypeScript backends, not `javascript-*`): module the `-- @json` types are imported from; emits one `import type { ... } from "<module>";` of the referenced non-built-in types, none when no `@json` type is used.
+
+```toml
+[[sql.gen]]
+backend = "typescript-pg"
+output = "src/generated"
+row_type = "zod"
+zod_parse = "true"
+bigint = "number"
+output_layout = "per_file"
 ```
 
 ## Type Resolution

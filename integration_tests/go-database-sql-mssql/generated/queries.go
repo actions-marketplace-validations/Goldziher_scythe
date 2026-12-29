@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=go-database-sql engine=mssql schema=sch2:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=go-database-sql engine=mssql schema=sch3:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
 package queries
 
 import (
@@ -119,7 +119,7 @@ func CreateUser(ctx context.Context, db *sql.DB, Id int32, Name string, Email *s
 	return r, err
 }
 
-func UpdateUserEmail(ctx context.Context, db *sql.DB, Email string, Id int32) error {
+func UpdateUserEmail(ctx context.Context, db *sql.DB, Email *string, Id int32) error {
 	_, err := db.ExecContext(ctx, "UPDATE users SET email = @p1 WHERE id = @p2", Email, Id)
 	return err
 }

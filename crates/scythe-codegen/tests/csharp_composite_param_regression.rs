@@ -42,6 +42,7 @@ fn csharp_npgsql_encodes_nullable_composite_params_as_text() {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     });
@@ -57,7 +58,8 @@ fn csharp_npgsql_encodes_nullable_composite_params_as_text() {
         "missing explicit cast:\n{query_fn}"
     );
     assert!(
-        query_fn.contains("(object?)home_address?.ToPgText() ?? DBNull.Value"),
+        query_fn.contains("(object?)home_address?.ToPgText() is { } bound1")
+            && query_fn.contains("NpgsqlDbType.Unknown) { Value = DBNull.Value }"),
         "whole-composite null must bind as DBNull:\n{query_fn}"
     );
     assert!(
@@ -100,6 +102,7 @@ fn csharp_npgsql_casts_placeholder_tokens_without_prefix_corruption() {
                 nullable: false,
                 position,
                 source_relation: None,
+                sql_type: None,
             })
             .collect();
         query.composites = vec![address_composite()];

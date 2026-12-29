@@ -5,21 +5,21 @@
 Prerequisites:
 
 - [rustup](https://rustup.rs/) (installs the pinned toolchain from `.rust-toolchain.toml`)
-- [Task](https://taskfile.dev/) runner
+- [mise](https://mise.jdx.dev/) (installs the pinned tools from `mise.toml` and runs the tasks)
 - Docker (for integration tests only)
 
 ```bash
 git clone https://github.com/Goldziher/scythe.git
 cd scythe
-task setup    # install pre-commit hooks, fetch dependencies
-task check    # run lint + test — verify everything passes
+mise run setup    # install tools and pre-commit hooks, fetch dependencies
+mise run check    # run lint + test — verify everything passes
 ```
 
 This should take under 5 minutes from clone to green tests.
 
 ## Pre-commit hooks
 
-Install the git hooks with `task setup` (or `poly hooks install` directly). On
+Install the git hooks with `mise run setup` (or `poly hooks install` directly). On
 every commit, poly runs lint, format, and file-safety checks plus `cargo clippy`;
 the Cargo hook also runs `cargo sort`, `cargo machete`, and `cargo deny`, and the
 commit-msg hook validates the message. Run all hooks manually with
@@ -58,7 +58,7 @@ Key directories:
 | `tools/test-generator/` | Generates Rust tests from JSON fixtures |
 | `tools/snippet-runner/` | Validates documentation code snippets |
 | `tools/migrate-fixtures/` | Fixture migration utility |
-| `docs/` | Documentation site |
+| `website/src/content/docs/` | Documentation site |
 
 ## Adding a Language Backend
 
@@ -74,7 +74,7 @@ Key directories:
 
 6. Add test fixture expectations in `testing_data/` if the backend requires new fixture coverage.
 
-7. Add integration test tasks in `integration_tests/Taskfile.yaml`.
+7. Add integration test tasks in `integration_tests/mise.toml`.
 
 All 275+ existing fixtures will automatically test the new backend through snapshot tests.
 
@@ -100,18 +100,18 @@ All 275+ existing fixtures will automatically test the new backend through snaps
 
 4. Add tests in the rule file itself.
 
-5. Document the rule in `docs/reference/lint-rules.md`.
+5. Document the rule in `website/src/content/docs/reference/lint-rules.md`.
 
 ## Testing
 
 | Command | What it runs |
 |---|---|
-| `task test` | Unit tests + snapshot tests + fixture-generated tests |
-| `task test:verbose` | Same, with `--nocapture` output |
-| `task lint` | All linters via poly (fmt, clippy, cargo-deny, cargo-machete, etc.) |
-| `task check` | Lint + test combined |
-| `task snippets:validate` | Validate documentation code snippets at syntax level |
-| `task snippets:validate:compile` | Validate documentation code snippets at compile level |
+| `mise run test` | Unit tests + snapshot tests + fixture-generated tests |
+| `mise run test:verbose` | Same, with `--nocapture` output |
+| `mise run lint` | All linters via poly (fmt, clippy, cargo-deny, cargo-machete, etc.) |
+| `mise run check` | Lint + test combined |
+| `mise run snippets:validate` | Validate documentation code snippets at syntax level |
+| `mise run snippets:validate:compile` | Validate documentation code snippets at compile level |
 
 ## Fixture Conventions
 
@@ -129,6 +129,10 @@ There is no standalone JSON Schema for the fixture format: the loader in `tools/
 stale key fails fixture loading with an error naming the offending key, rather than silently loading as an empty
 default.
 
+A lint fixture declares `expected.lint.violations` (rule ids that must be among the reported violations; others
+may also be reported) and `expected.lint.absent_rules` (rule ids that must not be reported). A lint fixture with
+neither asserts that nothing is reported.
+
 Fixture-generated tests: tests are generated from JSON fixtures in `testing_data/` by the `test-generator` tool. CI runs this automatically. To regenerate locally:
 
 ```bash
@@ -139,13 +143,13 @@ cargo fmt --all
 Integration tests require Docker. From `integration_tests/`:
 
 ```bash
-task db:up        # start PostgreSQL/MySQL/SQLite containers
-task db:migrate   # apply schema
-task all          # run all integration tests
-task db:down      # stop containers
+mise run db:up        # start PostgreSQL/MySQL/SQLite containers
+mise run db:migrate   # apply schema
+mise run all          # run all integration tests
+mise run db:down      # stop containers
 ```
 
-Individual integration tests: `task test:rust-sqlx`, `task test:python-psycopg3`, etc.
+Individual integration tests: `mise run test:rust-sqlx`, `mise run test:python-psycopg3`, etc.
 
 ## Code Style
 
@@ -204,3 +208,14 @@ Use `feat!:` or `fix!:` prefix for breaking changes.
 ## License
 
 By contributing, you agree that your contributions will be licensed under the MIT License.
+
+## AI governance and plugin bundles
+
+ai-rulez is never pinned: the tasks run its latest release through `npx -y ai-rulez@latest` (Node 22 or later).
+Installing governance hooks requires Python 3.11 or newer. Run `mise run governance:hooks`
+without replacing existing local preferences. Edit `.ai-rulez/` for maintainer
+governance and `plugin/.ai-rulez/` for installable product skills. Run
+`mise run governance:check` and `mise run plugin:verify` before committing.
+See [plugin installation and publishing](plugin/assets/README.md).
+
+Registry publisher identities and initial account enrollment are documented in [Plugin distribution](.github/PLUGIN-PUBLISHING.md).

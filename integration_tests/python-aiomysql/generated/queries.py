@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-aiomysql engine=mysql schema=sch2:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-aiomysql engine=mysql schema=sch3:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 from dataclasses import dataclass
@@ -181,7 +181,7 @@ async def get_last_insert_user(conn: aiomysql.Connection) -> GetLastInsertUserRo
     )
 
 
-async def update_user_email(conn: aiomysql.Connection, *, email: str, id: int) -> None:
+async def update_user_email(conn: aiomysql.Connection, *, email: str | None, id: int) -> None:
     """Execute UpdateUserEmail query."""
     async with conn.cursor() as cur:
         await cur.execute("""UPDATE users SET email = %s WHERE id = %s""", (email, id))

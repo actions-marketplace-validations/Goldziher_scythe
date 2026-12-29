@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-aiomysql engine=mariadb schema=sch2:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-aiomysql engine=mariadb schema=sch3:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 from dataclasses import dataclass
@@ -161,7 +161,7 @@ async def create_user(conn: aiomysql.Connection, *, name: str, email: str | None
     return CreateUserRow(id=row[0], name=row[1], email=row[2])
 
 
-async def update_user_email(conn: aiomysql.Connection, *, email: str, id: str) -> None:
+async def update_user_email(conn: aiomysql.Connection, *, email: str | None, id: str) -> None:
     """Execute UpdateUserEmail query."""
     async with conn.cursor() as cur:
         await cur.execute("""UPDATE users SET email = %s WHERE id = %s""", (email, id))

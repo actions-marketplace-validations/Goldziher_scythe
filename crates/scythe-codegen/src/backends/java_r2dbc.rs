@@ -8,13 +8,18 @@ use scythe_backend::naming::{
 
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
-use crate::backends::jvm_common;
+use crate::backends::jvm_common::{self, box_primitive, java_array_element_type};
+use crate::backends::list_params;
+
+/// The Java collection type array parameters are declared with.
+const PARAM_LIST_TYPE: &str = "java.util.List";
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-r2dbc.mysql.toml");
@@ -46,47 +51,6 @@ impl JavaR2dbcBackend {
     }
 }
 
-/// Convert PostgreSQL `$1, $2, ...` placeholders for R2DBC drivers.
-/// PostgreSQL R2DBC uses `$1, $2, ...` natively (no conversion needed).
-/// MySQL/SQLite R2DBC drivers use `?` placeholders.
-fn pg_to_r2dbc_params(sql: &str, is_pg: bool) -> String {
-    if is_pg {
-        return sql.to_string();
-    }
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '$' {
-            if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    chars.next();
-                }
-                result.push('?');
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
-/// Convert a Java primitive type to its boxed equivalent for nullable usage.
-fn box_primitive(java_type: &str) -> &str {
-    match java_type {
-        "boolean" => "Boolean",
-        "byte" => "Byte",
-        "short" => "Short",
-        "int" => "Integer",
-        "long" => "Long",
-        "float" => "Float",
-        "double" => "Double",
-        "char" => "Character",
-        _ => java_type,
-    }
-}
-
 /// The class literal to hand `Row.get(name, Class<T>)` for a column.
 ///
 /// `Row.get` is generic in its class argument, so the only class that produces
@@ -103,16 +67,6 @@ fn box_primitive(java_type: &str) -> &str {
 /// Class<T>)` the way the boxed form does).
 fn r2dbc_row_class(java_type: &str) -> String {
     jvm_common::java_class_literal(box_primitive(java_type))
-}
-
-/// The boxed Java element type for an array column's `List<{T}>`. See
-/// `java_jdbc.rs`'s `java_array_element_type` for the full reasoning --
-/// duplicated here rather than shared because the two backends have no other
-/// coupling and this is a five-line wrapper around `resolve_type`.
-fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    resolve_type(element_neutral, manifest, false)
-        .map(|t| box_primitive(&t).to_string())
-        .unwrap_or_else(|_| "Object".to_string())
 }
 
 /// The Java type an array column is declared *and* cast as: `List<{T}>` with
@@ -324,12 +278,27 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
         return format!("{}.fromText(row.get(\"{}\", String.class))", col.lang_type, col.name);
     }
     if let Some(element) = jvm_common::array_element_neutral_type(&col.neutral_type) {
+        // ~keep A two-dimensional column: `List<Integer>[]` is not a legal class literal.
+        let element = scythe_core::analyzer::strip_nullable(element).unwrap_or(element);
+        if let Some(inner) = jvm_common::array_element_neutral_type(element) {
+            let boxed = java_array_element_type(inner, manifest);
+            let get_expr = format!("row.get(\"{}\", {boxed}[][].class)", col.name);
+            return format!(
+                "{get_expr} == null ? null : java.util.Arrays.stream({get_expr}).map(java.util.Arrays::asList).toList()"
+            );
+        }
         let boxed_element = java_array_element_type(element, manifest);
         let get_expr = format!("row.get(\"{}\", {}[].class)", col.name, boxed_element);
         return format!("{get_expr} == null ? null : java.util.Arrays.asList({get_expr})");
     }
     if col.neutral_type.starts_with("enum::") {
-        return format!("{}.fromValue(row.get(\"{}\", String.class))", col.lang_type, col.name);
+        let get = format!("row.get(\"{}\", String.class)", col.name);
+        let value = format!("{}.fromValue({get})", col.lang_type);
+        return if col.nullable {
+            format!("{get} == null ? null : {value}")
+        } else {
+            value
+        };
     }
     let class = r2dbc_row_class(&col.lang_type);
     format!("row.get(\"{}\", {})", col.name, class)
@@ -348,34 +317,10 @@ fn r2dbc_cast_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
     box_primitive(&col.lang_type).to_string()
 }
 
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam) -> String {
-    if param.nullable {
-        box_primitive(&param.lang_type).to_string()
-    } else {
-        param.full_type.clone()
-    }
-}
-
-/// Check whether a Java type is a primitive (not a reference type).
-fn is_java_primitive(java_type: &str) -> bool {
-    matches!(
-        java_type,
-        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
-    )
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam) -> String {
-    let param_type = java_param_type(param);
-    if param.nullable {
-        format!("@Nullable {} {}", param_type, param.field_name)
-    } else if !is_java_primitive(&param.lang_type) {
-        format!("@Nonnull {} {}", param_type, param.field_name)
-    } else {
-        format!("{} {}", param_type, param.field_name)
-    }
-}
+/// Runs a batch and reads each result: a statement whose results are never
+/// consumed does not complete, so the commit queued behind it waits for ever.
+const JAVA_R2DBC_BATCH_EXECUTE: &str =
+    "                    return Flux.from(stmt.execute()).concatMap(result -> result.getRowsUpdated()).then();";
 
 /// ~keep The expression bound at an R2DBC placeholder for `param`.
 ///
@@ -392,7 +337,9 @@ fn java_annotated_param(param: &ResolvedParam) -> String {
 /// loop variable (`item`, or `item.fieldName()` off a generated batch-params record) instead of
 /// a parameter field.
 fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        r2dbc_array_expr(receiver, element, param)
+    } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}.getValue()")
     } else if param.neutral_type.starts_with("composite::") {
         format!("{receiver}.toPgText()")
@@ -401,11 +348,52 @@ fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
     }
 }
 
+/// The Java array an R2DBC driver binds for a list: it has no codec for `List`.
+fn r2dbc_array_expr(receiver: &str, element: &str, param: &ResolvedParam) -> String {
+    let convert = if element.starts_with("enum::") {
+        Some("v.getValue()")
+    } else if element.starts_with("composite::") {
+        Some("v.toPgText()")
+    } else if element == "bytes" {
+        Some(r#""\\x" + java.util.HexFormat.of().formatHex(v)"#)
+    } else {
+        None
+    };
+    let array = match convert {
+        Some(call) => format!("{receiver}.stream().map(v -> v == null ? null : {call}).toArray(String[]::new)"),
+        None => format!(
+            "{receiver}.toArray({}[]::new)",
+            r2dbc_array_element_class(&param.lang_type)
+        ),
+    };
+    if param.nullable {
+        format!("{receiver} == null ? null : {array}")
+    } else {
+        array
+    }
+}
+
+/// The element class of the list type `lang_type`, without the annotation of a
+/// NULL-accepting element or generic arguments.
+fn r2dbc_array_element_class(lang_type: &str) -> String {
+    let element = lang_type
+        .find('<')
+        .map_or(lang_type, |open| &lang_type[open + 1..lang_type.len() - 1]);
+    let element = element.strip_prefix("@Nullable ").unwrap_or(element);
+    jvm_common::erase_generics(box_primitive(element)).to_string()
+}
+
 /// ~keep The `Class<?>` literal to hand `bindNull(index, Class<?>)` for a nullable, non-enum
 /// `param`. Reuses the same boxing rule `r2dbc_row_class` already applies to a read result --
 /// `Statement.bindNull` is generic in the same way `Row.get` is, so the boxed class is what the
 /// driver expects here too.
 fn r2dbc_bind_null_class(param: &ResolvedParam) -> String {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        if element.starts_with("enum::") || element.starts_with("composite::") || element == "bytes" {
+            return "String[].class".to_string();
+        }
+        return format!("{}[].class", r2dbc_array_element_class(&param.lang_type));
+    }
     if param.neutral_type.starts_with("composite::") {
         return "String.class".to_string();
     }
@@ -433,15 +421,29 @@ else {\n            stmt.bind(index, value);\n        }\n    }";
 /// evaluates that call before the helper ever runs, so a null field would NPE on the way to the
 /// null check it was supposed to hit. It gets its own inline `if`/`else` instead, checking the raw
 /// field before `.getValue()` is ever called on it.
-fn write_r2dbc_bind(out: &mut String, indent: &str, index: usize, param: &ResolvedParam) {
-    write_r2dbc_bind_for(out, indent, index, param, &param.field_name);
+fn write_r2dbc_bind(out: &mut String, indent: &str, index: usize, param: &ResolvedParam, is_pg: bool) {
+    write_r2dbc_bind_for(out, indent, index, param, &param.field_name, is_pg);
 }
 
 /// ~keep Same as [`write_r2dbc_bind`], generalized to an arbitrary `receiver` expression -- see
 /// [`r2dbc_bind_expr_for`] for why the `:batch` bind sites need this instead of the field-only
 /// version. `write_r2dbc_bind` is a thin wrapper over this that passes `param.field_name`, so
 /// every bind site (ordinary and batch) shares one null/enum-aware code path.
-fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &ResolvedParam, receiver: &str) {
+fn write_r2dbc_bind_for(
+    out: &mut String,
+    indent: &str,
+    index: usize,
+    param: &ResolvedParam,
+    receiver: &str,
+    is_pg: bool,
+) {
+    if is_pg && jvm_common::binds_untyped(&param.neutral_type) {
+        let _ = writeln!(
+            out,
+            "{indent}stmt.bind({index}, io.r2dbc.spi.Parameters.in(io.r2dbc.postgresql.codec.PostgresqlObjectId.UNSPECIFIED, {receiver}));"
+        );
+        return;
+    }
     let expr = r2dbc_bind_expr_for(receiver, param);
     if !param.nullable {
         let _ = writeln!(out, "{indent}stmt.bind({index}, {expr});");
@@ -457,35 +459,6 @@ fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &Re
         let class = r2dbc_bind_null_class(param);
         let _ = writeln!(out, "{indent}bindNullable(stmt, {index}, {expr}, {class});");
     }
-}
-
-/// ~keep Append explicit casts to PostgreSQL placeholders for typed string parameters.
-///
-/// R2DBC is stricter than JDBC here. A JDBC `setObject` sends the value untyped and lets the
-/// server infer it, so `WHERE status = $1` against a `user_status` column just works. The
-/// r2dbc-postgresql driver instead sends a *typed* parameter, and since the bind expression is
-/// the enum's SQL spelling (a String -- see `r2dbc_bind_expr_for`), the server receives
-/// `character varying` and refuses: "column \"status\" is of type user_status but expression is
-/// of type character varying", or "operator does not exist: user_status = character varying" in
-/// a predicate. Casting at the placeholder keeps the generated code self-sufficient -- the
-/// alternative, registering an `EnumCodec` on the ConnectionFactory, would push the requirement
-/// onto every caller and silently break the ones who did not.
-///
-/// Only for PostgreSQL: MySQL enums are already strings on the wire.
-fn add_pg_enum_casts(
-    sql: &str,
-    analyzed_params: &[scythe_core::analyzer::AnalyzedParam],
-    params: &[ResolvedParam],
-    is_pg: bool,
-) -> String {
-    if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
-    {
-        return sql.to_string();
-    }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
 }
 
 impl CodegenBackend for JavaR2dbcBackend {
@@ -512,6 +485,10 @@ impl CodegenBackend for JavaR2dbcBackend {
 
     fn supported_engines(&self) -> &[&str] {
         &["postgresql", "mysql", "mariadb", "sqlite"]
+    }
+
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
     }
 
     /// The header ends by opening `public class Queries {`, matching
@@ -595,17 +572,29 @@ impl CodegenBackend for JavaR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
-            &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let (sql, binds) = jvm_common::r2dbc_statement(
+            &jvm_common::add_pg_enum_casts(
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                )?,
                 &analyzed.params,
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
-        ));
+            self.sql_dialect(),
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let mut out = String::new();
@@ -616,8 +605,8 @@ impl CodegenBackend for JavaR2dbcBackend {
             // off here means `write_r2dbc_bind` gets pure indentation without touching any of
             // those call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param, self.is_pg);
             }
         };
 
@@ -744,7 +733,13 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p), p.field_name))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                jvm_common::java_param_type(p, &self.manifest, PARAM_LIST_TYPE),
+                                p.field_name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -754,6 +749,7 @@ impl CodegenBackend for JavaR2dbcBackend {
                         "public static Mono<Void> {}(ConnectionFactory cf, java.util.List<{}> items) {{",
                         batch_fn_name, params_record_name
                     );
+                    let _ = writeln!(out, "    if (items.isEmpty()) return Mono.empty();");
                     let _ = writeln!(out, "    return Mono.from(cf.create())");
                     let _ = writeln!(out, "        .flatMap(conn -> {{");
                     let _ = writeln!(out, "            return Mono.from(conn.beginTransaction())");
@@ -762,13 +758,20 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    for (i, param) in params.iter().enumerate() {
+                    for (index, param) in &binds {
                         let receiver = format!("item.{}()", param.field_name);
-                        write_r2dbc_bind_for(&mut out, "                        ", i, param, &receiver);
+                        write_r2dbc_bind_for(
+                            &mut out,
+                            "                        ",
+                            *index,
+                            param,
+                            &receiver,
+                            self.is_pg,
+                        );
                     }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
-                    let _ = writeln!(out, "                    return Flux.from(stmt.execute()).then();");
+                    let _ = writeln!(out, "{JAVA_R2DBC_BATCH_EXECUTE}");
                     let _ = writeln!(out, "                }}))");
                     let _ = writeln!(out, "                .then(Mono.from(conn.commitTransaction()))");
                     let _ = writeln!(
@@ -787,8 +790,9 @@ impl CodegenBackend for JavaR2dbcBackend {
                         out,
                         "public static Mono<Void> {}(ConnectionFactory cf, java.util.List<{}> items) {{",
                         batch_fn_name,
-                        java_param_type(param)
+                        jvm_common::java_param_type(param, &self.manifest, PARAM_LIST_TYPE)
                     );
+                    let _ = writeln!(out, "    if (items.isEmpty()) return Mono.empty();");
                     let _ = writeln!(out, "    return Mono.from(cf.create())");
                     let _ = writeln!(out, "        .flatMap(conn -> {{");
                     let _ = writeln!(out, "            return Mono.from(conn.beginTransaction())");
@@ -797,10 +801,12 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    write_r2dbc_bind_for(&mut out, "                        ", 0, param, "item");
+                    for (index, param) in &binds {
+                        write_r2dbc_bind_for(&mut out, "                        ", *index, param, "item", self.is_pg);
+                    }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
-                    let _ = writeln!(out, "                    return Flux.from(stmt.execute()).then();");
+                    let _ = writeln!(out, "{JAVA_R2DBC_BATCH_EXECUTE}");
                     let _ = writeln!(out, "                }}))");
                     let _ = writeln!(out, "                .then(Mono.from(conn.commitTransaction()))");
                     let _ = writeln!(
@@ -819,15 +825,22 @@ impl CodegenBackend for JavaR2dbcBackend {
                         "public static Mono<Void> {}(ConnectionFactory cf, int count) {{",
                         batch_fn_name
                     );
+                    let _ = writeln!(out, "    if (count <= 0) return Mono.empty();");
                     let _ = writeln!(out, "    return Mono.from(cf.create())");
                     let _ = writeln!(out, "        .flatMap(conn -> {{");
                     let _ = writeln!(out, "            return Mono.from(conn.beginTransaction())");
                     let _ = writeln!(out, "                .then(Mono.defer(() -> {{");
-                    let _ = writeln!(out, "                    var stmt = conn.createStatement(\"{}\");", sql);
-                    let _ = writeln!(out, "                    for (int i = 1; i < count; i++) {{");
-                    let _ = writeln!(out, "                        stmt.add();");
-                    let _ = writeln!(out, "                    }}");
-                    let _ = writeln!(out, "                    return Flux.from(stmt.execute()).then();");
+                    // ~keep `Statement.add` saves a set of bindings, so without any it adds no execution.
+                    let _ = writeln!(out, "                    return Flux.range(0, count)");
+                    let _ = writeln!(
+                        out,
+                        "                        .concatMap(i -> Flux.from(conn.createStatement(\"{sql}\").execute())"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "                            .concatMap(result -> result.getRowsUpdated()))"
+                    );
+                    let _ = writeln!(out, "                        .then();");
                     let _ = writeln!(out, "                }}))");
                     let _ = writeln!(out, "                .then(Mono.from(conn.commitTransaction()))");
                     let _ = writeln!(
@@ -856,6 +869,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         let _ = writeln!(out, "public enum {} {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_java_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }
@@ -897,11 +911,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         let field_types: Vec<String> = composite
             .fields
             .iter()
-            .map(|f| {
-                resolve_type(&f.neutral_type, &self.manifest, f.nullable)
-                    .map(|t| t.into_owned())
-                    .unwrap_or_else(|_| "Object".to_string())
-            })
+            .map(|field| jvm_common::java_composite_field_type(field, &self.manifest))
             .collect();
         let params = composite
             .fields
@@ -1057,17 +1067,29 @@ impl CodegenBackend for JavaR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
-            &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let (sql, binds) = jvm_common::r2dbc_statement(
+            &jvm_common::add_pg_enum_casts(
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                )?,
                 &analyzed.params,
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
-        ));
+            self.sql_dialect(),
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let key_col = parent_columns
@@ -1085,8 +1107,8 @@ impl CodegenBackend for JavaR2dbcBackend {
         let _ = writeln!(out, "        cf.create(),");
         let _ = writeln!(out, "        conn -> {{");
         let _ = writeln!(out, "            var stmt = conn.createStatement(\"{sql}\");");
-        for (i, param) in params.iter().enumerate() {
-            write_r2dbc_bind(&mut out, "            ", i, param);
+        for (index, param) in &binds {
+            write_r2dbc_bind(&mut out, "            ", *index, param, self.is_pg);
         }
         let _ = writeln!(out, "            return Flux.from(stmt.execute())");
         let _ = writeln!(
@@ -1160,6 +1182,7 @@ impl CodegenBackend for JavaR2dbcBackend {
 
 #[cfg(test)]
 mod tests {
+    use crate::backends::test_support::id_param;
     use std::collections::HashMap;
 
     use scythe_core::analyzer::{
@@ -1294,7 +1317,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1410,7 +1433,7 @@ mod tests {
     fn test_write_r2dbc_bind_nullable_scalar_routes_through_bind_nullable_helper() {
         let param = make_scalar_param("name", "String", "string", true);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 0, &param);
+        write_r2dbc_bind(&mut out, "    ", 0, &param, true);
         assert_eq!(out, "    bindNullable(stmt, 0, name, String.class);\n");
     }
 
@@ -1418,7 +1441,7 @@ mod tests {
     fn test_write_r2dbc_bind_non_nullable_scalar_still_uses_plain_bind() {
         let param = make_scalar_param("id", "int", "int32", false);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 1, &param);
+        write_r2dbc_bind(&mut out, "    ", 1, &param, true);
         assert_eq!(out, "    stmt.bind(1, id);\n");
     }
 
@@ -1430,7 +1453,7 @@ mod tests {
     fn test_write_r2dbc_bind_nullable_enum_checks_raw_field_before_get_value() {
         let param = make_scalar_param("status", "UserStatus", "enum::user_status", true);
         let mut out = String::new();
-        write_r2dbc_bind(&mut out, "    ", 2, &param);
+        write_r2dbc_bind(&mut out, "    ", 2, &param, true);
         assert_eq!(
             out,
             "    if (status == null) {\n        \
@@ -1519,7 +1542,7 @@ mod tests {
     fn test_write_r2dbc_bind_for_batch_receiver_routes_nullable_scalar_through_bind_nullable_helper() {
         let param = make_scalar_param("notes", "String", "string", true);
         let mut out = String::new();
-        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.notes()");
+        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.notes()", true);
         assert_eq!(out, "    bindNullable(stmt, 0, item.notes(), String.class);\n");
     }
 
@@ -1531,7 +1554,7 @@ mod tests {
     fn test_write_r2dbc_bind_for_batch_receiver_nullable_enum_checks_receiver_before_get_value() {
         let param = make_scalar_param("status", "UserStatus", "enum::user_status", true);
         let mut out = String::new();
-        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.status()");
+        write_r2dbc_bind_for(&mut out, "    ", 0, &param, "item.status()", true);
         assert_eq!(
             out,
             "    if (item.status() == null) {\n        \

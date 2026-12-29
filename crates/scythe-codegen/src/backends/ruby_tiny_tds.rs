@@ -11,62 +11,64 @@ use crate::backend_trait::{CodegenBackend, GroupedQueryFn, RbsGenerationContext,
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/ruby-tiny-tds.toml");
 
-/// Check if a neutral type should not be escaped (numeric or boolean types).
-/// Neutral types are core type identifiers like "int32", "bool", "decimal".
-fn is_numeric_or_bool_type(neutral_type: &str) -> bool {
-    let base_type = if neutral_type.contains('<') {
-        neutral_type.split('<').next().unwrap_or("")
-    } else {
-        neutral_type
-    };
-
-    matches!(
-        base_type,
-        "bool" | "int16" | "int32" | "int64" | "float32" | "float64" | "decimal"
-    )
+/// `sql` with each placeholder (`$N` or `?`) named `@pN` for TinyTDS. Bracketed
+/// identifiers (`[a?b]`) are SQL Server syntax, so they are left alone.
+fn named_placeholder_sql(sql: &str) -> String {
+    super::rewrite_placeholders_indexed(sql, scythe_core::SqlDialect::MsSql, |n| format!("@p{n}")).0
 }
 
-/// Check if a neutral type is specifically a boolean.
-fn is_bool_type(neutral_type: &str) -> bool {
-    let base_type = if neutral_type.contains('<') {
-        neutral_type.split('<').next().unwrap_or("")
-    } else {
-        neutral_type
-    };
-    base_type == "bool"
+/// The Ruby expression for a numeric or boolean parameter's SQL literal, or
+/// `None` for a type that is spliced as a quoted string. Only a number can reach
+/// the SQL text through a numeric type: `Integer(x)`, `Float(x)` and
+/// `BigDecimal(x.to_s)` raise on anything else.
+fn numeric_inline_expr(neutral_type: &str, var_access: &str) -> Option<String> {
+    let base_type = neutral_type.split('<').next().unwrap_or("");
+    match base_type {
+        "bool" => Some(format!("({var_access} ? 1 : 0)")),
+        "int16" | "int32" | "int64" => Some(format!("Integer({var_access})")),
+        "float32" | "float64" => Some(format!("Float({var_access})")),
+        "decimal" => Some(format!("BigDecimal({var_access}.to_s).to_s('F')")),
+        _ => None,
+    }
 }
 
 /// Generate the inline SQL interpolation for a parameter value.
 /// Returns the string that replaces `@pN` directly in the SQL body.
-/// - Booleans: `#{var ? 1 : 0}`
-/// - Other numeric/decimal types: `#{var}`
-/// - Nullable strings: `#{var.nil? ? 'NULL' : "'#{client.escape(var)}'"}`
-/// - Non-nullable strings: `'#{client.escape(var)}'`
+/// - Booleans: `#{(var ? 1 : 0)}`
+/// - Numeric types: `#{Integer(var)}`, `#{Float(var)}` or `#{BigDecimal(var.to_s).to_s('F')}`
+/// - Strings: `'#{client.escape(var)}'`
+/// - Nullable parameters of every type: `#{var.nil? ? 'NULL' : <value>}`
 /// - `var_access` is used to reference the variable (e.g., "id" or "item[:id]")
 fn generate_inline_value(neutral_type: &str, var_access: &str, nullable: bool) -> String {
-    if is_bool_type(neutral_type) {
-        format!("#{{{} ? 1 : 0}}", var_access)
-    } else if is_numeric_or_bool_type(neutral_type) {
-        format!("#{{{}}}", var_access)
-    } else if nullable {
-        format!(
-            "#{{ {}.nil? ? 'NULL' : \"'#{{client.escape({})}}'\"}}",
-            var_access, var_access
-        )
-    } else {
-        format!("'#{{client.escape({})}}'", var_access)
+    let numeric = numeric_inline_expr(neutral_type, var_access);
+    match (numeric, nullable) {
+        (Some(expr), false) => format!("#{{{expr}}}"),
+        (Some(expr), true) => format!("#{{{var_access}.nil? ? 'NULL' : {expr}}}"),
+        (None, false) => format!("'#{{client.escape({var_access})}}'"),
+        (None, true) => format!("#{{{var_access}.nil? ? 'NULL' : \"'#{{client.escape({var_access})}}'\"}}"),
     }
 }
 
-/// Replace `@p1`, `@p2`, ... placeholders in the SQL string with inline Ruby interpolations.
+/// Escape the cleaned SQL for a Ruby double-quoted string and splice each
+/// `$N` / `?` placeholder in as its inline Ruby interpolation, in one
+/// lexer-aware pass so a `@p1` inside a string literal or a bracketed
+/// identifier is left as the text it is.
 fn inline_params(sql: &str, params: &[(String, String, bool)]) -> String {
-    let mut result = sql.to_string();
-    for (index, (neutral_type, var_access, nullable)) in params.iter().enumerate().rev() {
-        let placeholder = format!("@p{}", index + 1);
-        let value = generate_inline_value(neutral_type, var_access, *nullable);
-        result = result.replace(&placeholder, &value);
-    }
-    result
+    super::map_sql_text_and_placeholders(
+        sql,
+        scythe_core::SqlDialect::MsSql,
+        crate::sql_literal::escape_ruby_double_quoted,
+        |position| {
+            usize::try_from(position)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|index| params.get(index))
+                .map_or_else(
+                    || format!("@p{position}"),
+                    |(neutral_type, var_access, nullable)| generate_inline_value(neutral_type, var_access, *nullable),
+                )
+        },
+    )
 }
 
 pub struct RubyTinyTdsBackend {
@@ -121,7 +123,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
 
     fn file_header(&self) -> String {
         format!(
-            "require \"tiny_tds\"\n\nmodule Queries\n{}",
+            "require \"tiny_tds\"\nrequire \"bigdecimal\"\n\nmodule Queries\n{}",
             super::ruby_rbs::RECORD_NOT_FOUND_CLASS
         )
     }
@@ -154,10 +156,13 @@ impl CodegenBackend for RubyTinyTdsBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
-            |n| format!("@p{n}"),
-        ));
+        let clean_sql = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&named_placeholder_sql(&clean_sql));
         let mut out = String::new();
 
         let param_list = params
@@ -181,7 +186,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                         .iter()
                         .map(|p| (p.neutral_type.clone(), p.field_name.clone(), p.nullable))
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "    sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "    result = client.execute(sql).first");
                 }
@@ -206,7 +211,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                         .iter()
                         .map(|p| (p.neutral_type.clone(), p.field_name.clone(), p.nullable))
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "    sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "    result = client.execute(sql).first");
                 }
@@ -237,7 +242,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                             (p.neutral_type.clone(), var_access, p.nullable)
                         })
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "      sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "      client.execute(sql).do");
                 }
@@ -253,7 +258,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                         .iter()
                         .map(|p| (p.neutral_type.clone(), p.field_name.clone(), p.nullable))
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "    sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "    results = client.execute(sql)");
                 }
@@ -274,7 +279,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                         .iter()
                         .map(|p| (p.neutral_type.clone(), p.field_name.clone(), p.nullable))
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "    sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "    client.execute(sql).do");
                 }
@@ -288,7 +293,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                         .iter()
                         .map(|p| (p.neutral_type.clone(), p.field_name.clone(), p.nullable))
                         .collect();
-                    let inlined_sql = inline_params(&sql, &params_info);
+                    let inlined_sql = inline_params(&clean_sql, &params_info);
                     let _ = writeln!(out, "    sql = \"{}\"", inlined_sql);
                     let _ = writeln!(out, "    client.execute(sql).affected_rows");
                 }
@@ -326,10 +331,13 @@ impl CodegenBackend for RubyTinyTdsBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&named_placeholder_sql(
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
         ));
 
         let param_list = params
@@ -339,31 +347,12 @@ impl CodegenBackend for RubyTinyTdsBackend {
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
-        let sql_with_placeholders = {
-            let mut s = sql.clone();
-            let mut n = 1u32;
-            while let Some(pos) = s.find('$') {
-                let end = s[pos + 1..]
-                    .find(|c: char| !c.is_ascii_digit())
-                    .map_or(s.len(), |i| pos + 1 + i);
-                s.replace_range(pos..end, &format!("@p{n}"));
-                n += 1;
-            }
-            s
-        };
-
-        let final_sql = if params.is_empty() {
-            sql_with_placeholders.clone()
-        } else {
-            sql_with_placeholders
-        };
-
         let mut out = String::new();
         let _ = writeln!(out, "  def self.{}(client{}{})", func_name, sep, param_list);
         if params.is_empty() {
-            let _ = writeln!(out, "    results = client.execute(\"{}\")", final_sql);
+            let _ = writeln!(out, "    results = client.execute(\"{}\")", sql);
         } else {
-            let _ = writeln!(out, "    sql = \"{}\"", final_sql);
+            let _ = writeln!(out, "    sql = \"{}\"", sql);
             let params_hash = params
                 .iter()
                 .enumerate()
@@ -441,7 +430,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, GroupByConfig};
+    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
     fn make_grouped_query() -> AnalyzedQuery {
@@ -554,6 +543,143 @@ mod tests {
         assert!(
             query_fn.contains("GetUsersWithOrdersRow.new(**e)"),
             "must fold into parent; got:\n{query_fn}"
+        );
+    }
+
+    #[test]
+    fn should_name_placeholders_without_touching_bracketed_identifiers() {
+        let cases = [
+            (
+                "SELECT o.[a?b] AS value FROM orders o",
+                "SELECT o.[a?b] AS value FROM orders o",
+            ),
+            (
+                "SELECT [a $1] FROM t WHERE x = $2 AND y = $1",
+                "SELECT [a $1] FROM t WHERE x = @p2 AND y = @p1",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(named_placeholder_sql(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_grouped_ruby_tiny_tds_query_fn_keeps_bracketed_identifiers() {
+        let backend = RubyTinyTdsBackend::new("mssql").unwrap();
+        let mut query = make_grouped_query();
+        query.sql = "SELECT u.id, u.name, u.email, o.id AS order_id, o.[a?b] AS value, o.created_at AS order_date\nFROM users u\nJOIN orders o ON o.user_id = u.id".to_string();
+        query.params = Vec::new();
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("o.[a?b] AS value"), "got:\n{query_fn}");
+        assert!(!query_fn.contains("@p"), "got:\n{query_fn}");
+    }
+
+    #[test]
+    fn test_grouped_ruby_tiny_tds_query_fn_rewrites_only_placeholders() {
+        let backend = RubyTinyTdsBackend::new("mssql").unwrap();
+        let mut query = make_grouped_query();
+        query.sql = "SELECT u.id, u.name, u.email, o.id AS order_id, o.total, o.created_at AS order_date, u.c$1 AS tagged\nFROM users u\nJOIN orders o ON o.user_id = u.id WHERE u.id = $2 AND o.id = $1".to_string();
+        query.params = vec![
+            AnalyzedParam {
+                name: "order_id".to_string(),
+                neutral_type: "int32".to_string(),
+                position: 1,
+                ..Default::default()
+            },
+            AnalyzedParam {
+                name: "user_id".to_string(),
+                neutral_type: "int32".to_string(),
+                position: 2,
+                ..Default::default()
+            },
+        ];
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(
+            query_fn.contains("u.c$1 AS tagged"),
+            "a `$1` after an identifier character is not a placeholder; got:\n{query_fn}"
+        );
+        assert!(
+            query_fn.contains("WHERE u.id = @p2 AND o.id = @p1"),
+            "placeholders keep their own numbers; got:\n{query_fn}"
+        );
+    }
+
+    #[test]
+    fn should_inline_every_parameter_type_as_a_nil_safe_coerced_literal() {
+        let cases = [
+            ("int32", false, "#{Integer(x)}"),
+            ("int64", false, "#{Integer(x)}"),
+            ("float64", false, "#{Float(x)}"),
+            ("decimal", false, "#{BigDecimal(x.to_s).to_s('F')}"),
+            ("bool", false, "#{(x ? 1 : 0)}"),
+            ("string", false, "'#{client.escape(x)}'"),
+            ("int32", true, "#{x.nil? ? 'NULL' : Integer(x)}"),
+            ("decimal", true, "#{x.nil? ? 'NULL' : BigDecimal(x.to_s).to_s('F')}"),
+            ("bool", true, "#{x.nil? ? 'NULL' : (x ? 1 : 0)}"),
+            ("string", true, "#{x.nil? ? 'NULL' : \"'#{client.escape(x)}'\"}"),
+        ];
+        for (neutral_type, nullable, expected) in cases {
+            assert_eq!(
+                generate_inline_value(neutral_type, "x", nullable),
+                expected,
+                "{neutral_type} nullable={nullable}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_inline_params_only_at_real_placeholders() {
+        let params = vec![
+            ("int32".to_string(), "id".to_string(), false),
+            ("string".to_string(), "name".to_string(), false),
+        ];
+        let cases = [
+            (
+                "SELECT * FROM t WHERE note = '@p1' AND id = $1",
+                "SELECT * FROM t WHERE note = '@p1' AND id = #{Integer(id)}",
+            ),
+            (
+                "SELECT [@p1] FROM t WHERE id = $1 AND name = $2",
+                "SELECT [@p1] FROM t WHERE id = #{Integer(id)} AND name = '#{client.escape(name)}'",
+            ),
+            (
+                "SELECT 'a#{x}' FROM t WHERE id = $1",
+                "SELECT 'a\\#{x}' FROM t WHERE id = #{Integer(id)}",
+            ),
+            (
+                "SELECT 1 FROM t WHERE name = $2 AND id = $1",
+                "SELECT 1 FROM t WHERE name = '#{client.escape(name)}' AND id = #{Integer(id)}",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(inline_params(sql, &params), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_render_a_nullable_bool_parameter_as_null_in_the_generated_query() {
+        let backend = RubyTinyTdsBackend::new("mssql").unwrap();
+        let mut query = make_grouped_query();
+        query.command = QueryCommand::Exec;
+        query.group_by = None;
+        query.sql = "UPDATE t SET active = $1".to_string();
+        query.params = vec![AnalyzedParam {
+            name: "flag".to_string(),
+            neutral_type: "bool".to_string(),
+            nullable: true,
+            position: 1,
+            ..Default::default()
+        }];
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(
+            query_fn.contains("SET active = #{flag.nil? ? 'NULL' : (flag ? 1 : 0)}"),
+            "got:\n{query_fn}"
         );
     }
 }

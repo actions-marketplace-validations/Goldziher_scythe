@@ -3,8 +3,9 @@ use sqlparser::ast::ObjectName;
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
-use super::type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_key, object_name_to_raw_name};
-use super::{Catalog, Column, Table};
+use super::dependencies::Dependency;
+use super::type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_raw_name};
+use super::{Catalog, Column, Table, ViewKind};
 
 /// The analyzer's neutral-type vocabulary spellings that never appear as a
 /// genuine catalog `sql_type` string (`normalize_data_type` always emits
@@ -42,11 +43,13 @@ impl Catalog {
         name: ObjectName,
         view_columns: Vec<sqlparser::ast::ViewColumnDef>,
         query: sqlparser::ast::Query,
-        _materialized: bool,
+        materialized: bool,
+        temporary: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        let view_key = object_name_to_key(&name);
+        let view_key = self.relation_key(&name, temporary)?;
         let raw_name = object_name_to_raw_name(&name);
+        let dependencies = self.view_query_dependencies(&query);
 
         // `CREATE VIEW v (a, b) AS SELECT ...` renames the body's projected
         // columns positionally; it does not redeclare their types. The body
@@ -98,16 +101,41 @@ impl Catalog {
                         nullable: analyzed.nullable,
                         default: None,
                         primary_key: false,
+                        quoted: vc.name.quote_style.is_some(),
                     }
                 })
                 .collect();
-            self.tables.insert(view_key, Table { columns, raw_name });
+            self.register_view(
+                view_key,
+                Table::view(columns, raw_name, materialized),
+                materialized,
+                dependencies,
+            );
             return Ok(());
         }
 
         let columns = self.resolve_select_columns(query)?;
-        self.tables.insert(view_key, Table { columns, raw_name });
+        self.register_view(
+            view_key,
+            Table::view(columns, raw_name, materialized),
+            materialized,
+            dependencies,
+        );
         Ok(())
+    }
+
+    /// Register a view with what it reads: the `dependencies` of its query and
+    /// the enums, composites and domains its columns are typed with.
+    fn register_view(&mut self, key: String, table: Table, materialized: bool, dependencies: Vec<Dependency>) {
+        let dependencies = self.with_column_type_dependencies(dependencies, &table.columns);
+        self.view_dependencies.insert(key.clone(), dependencies);
+        let kind = if materialized {
+            ViewKind::Materialized
+        } else {
+            ViewKind::Plain
+        };
+        self.views.insert(key.clone(), kind);
+        self.tables.insert(key, table);
     }
 
     /// Resolve a raw `SELECT` query's projected output columns by
@@ -124,6 +152,7 @@ impl Catalog {
             sql: String::new(),
             stmt: sqlparser::ast::Statement::Query(Box::new(query)),
             annotations: crate::parser::Annotations::default(),
+            variants: None,
         };
 
         let analyzed = crate::analyzer::analyze(self, &wrapped)?;
@@ -137,6 +166,7 @@ impl Catalog {
                 nullable: c.nullable,
                 default: None,
                 primary_key: false,
+                quoted: c.quoted,
             })
             .collect())
     }

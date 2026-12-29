@@ -1,13 +1,12 @@
 """Platform+arch -> Rust target triple resolution for scythe release assets.
 
-Release assets published by goreleaser (verified against the v0.12.0 release):
+Release assets published by the publish workflow:
     scythe-x86_64-unknown-linux-gnu.tar.gz
     scythe-aarch64-unknown-linux-gnu.tar.gz
-    scythe-x86_64-apple-darwin.tar.gz
     scythe-aarch64-apple-darwin.tar.gz
-    scythe-x86_64-pc-windows-gnu.zip
+    scythe-x86_64-pc-windows-msvc.zip
 
-There is no musl target and no aarch64 Windows asset.
+There is no musl, Intel macOS or aarch64 Windows asset.
 """
 
 import sys
@@ -20,9 +19,8 @@ from scythe_sql.errors import ScytheSqlError
 TRIPLES: dict[tuple[str, str], str] = {
     ("linux", "x64"): "x86_64-unknown-linux-gnu",
     ("linux", "arm64"): "aarch64-unknown-linux-gnu",
-    ("darwin", "x64"): "x86_64-apple-darwin",
     ("darwin", "arm64"): "aarch64-apple-darwin",
-    ("win32", "x64"): "x86_64-pc-windows-gnu",
+    ("win32", "x64"): "x86_64-pc-windows-msvc",
 }
 
 _MACHINE_ALIASES: dict[str, str] = {
@@ -123,10 +121,17 @@ def resolve_target(
             "'cargo install scythe-cli' instead."
         )
 
+    if platform_key == "darwin" and arch_key == "x64":
+        raise UnsupportedPlatformError(
+            "scythe-sql: no prebuilt binary is published for Intel macOS (darwin/x64) since 0.23.0. "
+            "Install scythe with 'cargo install scythe-cli' instead. On Apple silicon, use an arm64 "
+            "Python rather than one running under Rosetta."
+        )
+
     if platform_key == "win32" and arch_key == "arm64":
         warn_fn(
             "scythe-sql: no native Windows ARM64 build is published; falling back to the "
-            "x86_64-pc-windows-gnu binary, which runs under Windows 11 ARM64 x64 emulation."
+            "x86_64-pc-windows-msvc binary, which runs under Windows 11 ARM64 x64 emulation."
         )
         return ResolvedTarget(target=TRIPLES[("win32", "x64")], archive_ext="zip", binary_name="scythe.exe")
 

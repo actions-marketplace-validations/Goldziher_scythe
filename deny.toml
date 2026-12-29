@@ -1,3 +1,14 @@
+[advisories]
+# ~keep RUSTSEC-2024-0449 (unsafe-libyaml unmaintained, no advisory against
+# ~keep scythe itself) arrives through sqruff-lib-dialects' serde_yaml 0.9, which
+# ~keep scythe does not control: it is unmaintained, not vulnerable, and it only
+# ~keep parses the dialect YAML shipped inside sqruff. `-D advisory-not-detected`
+# ~keep in CI fails this file the moment the entry stops matching, so the ignore
+# ~keep cannot outlive the dependency.
+# ~keep RUSTSEC-2026-0543 (chrono unmaintained, no vulnerability) arrives through
+# ~keep duckdb's arrow dependency, which scythe does not control.
+ignore = ["RUSTSEC-2024-0449", "RUSTSEC-2026-0543"]
+
 [licenses]
 allow = [
   "MIT",
@@ -11,7 +22,19 @@ allow = [
   "Unicode-DFS-2016",
   # ~keep tiny-keccak via DuckDB's Arrow stack; public-domain-equivalent and OSI-approved.
   "CC0-1.0",
-  # ~keep webpki-roots is used only while building bundled libduckdb; permissive data license.
+  # ~keep webpki-roots: Mozilla root store for PostgreSQL TLS and bundled libduckdb; permissive data license.
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies carry no version requirement.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

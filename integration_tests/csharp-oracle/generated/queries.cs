@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=csharp-oracle engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=csharp-oracle engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
 #nullable enable
 
 using Oracle.ManagedDataAccess.Client;
@@ -225,7 +225,7 @@ public static async Task<CreateUserRow> CreateUser(OracleConnection conn, string
     );
 }
 
-public static async Task UpdateUserEmail(OracleConnection conn, string email, long id) {
+public static async Task UpdateUserEmail(OracleConnection conn, string? email, long id) {
     using var cmd = new OracleCommand(@"UPDATE users SET email = :1 WHERE id = :2", conn);
     cmd.Parameters.Add(new OracleParameter { Value = (object)email ?? DBNull.Value });
     cmd.Parameters.Add(new OracleParameter { Value = (object)id ?? DBNull.Value });

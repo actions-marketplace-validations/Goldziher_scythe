@@ -24,6 +24,11 @@ enum TypePosition {
     /// `[types.docblock_containers]`, falling back per container name to
     /// `[types.containers]`.
     Docblock,
+    /// A function parameter the generated code only reads. A container name
+    /// `X` first looks for `X_param` in `[types.containers]` (a TypeScript
+    /// manifest maps `array_param` to `ReadonlyArray<{T}>` so a caller may pass
+    /// a readonly array), then falls back to `X`.
+    Param,
 }
 
 impl TypePosition {
@@ -36,9 +41,18 @@ impl TypePosition {
                 .docblock_containers
                 .get(name)
                 .or_else(|| manifest.types.containers.get(name)),
+            Self::Param => manifest
+                .types
+                .containers
+                .get(&format!("{name}{PARAM_CONTAINER_SUFFIX}"))
+                .or_else(|| manifest.types.containers.get(name)),
         }
     }
 }
+
+/// Suffix of a `[types.containers]` key that overrides a container for
+/// parameter positions.
+const PARAM_CONTAINER_SUFFIX: &str = "_param";
 
 /// Resolves a neutral type string to a language-specific type string.
 ///
@@ -99,6 +113,26 @@ pub fn resolve_type_pair<'a>(
 
     let full_type = if nullable {
         Cow::Owned(wrap_nullable(&lang_type, manifest)?)
+    } else {
+        lang_type.clone()
+    };
+
+    Ok((full_type, lang_type))
+}
+
+/// [`resolve_type_pair`] for a parameter the generated code only reads: a
+/// container with an `<name>_param` pattern in `[types.containers]` uses it at
+/// every nesting depth. Scalars and the user-written type inside `json_typed`
+/// resolve as in [`resolve_type_pair`].
+pub fn resolve_param_type_pair<'a>(
+    neutral: &str,
+    manifest: &'a BackendManifest,
+    nullable: bool,
+) -> Result<(Cow<'a, str>, Cow<'a, str>), BackendError> {
+    let lang_type = resolve_base_type_at(neutral, manifest, TypePosition::Param)?;
+
+    let full_type = if nullable {
+        Cow::Owned(wrap_nullable_at(&lang_type, manifest, TypePosition::Param)?)
     } else {
         lang_type.clone()
     };
@@ -170,10 +204,35 @@ fn try_resolve_container(
 
     let inner = inner.trim();
 
-    let resolved_inner = resolve_base_type_at(inner, manifest, position)?;
+    let resolved_inner = if container_name == JSON_TYPED_CONTAINER {
+        resolve_json_typed_inner(inner, manifest, position)?
+    } else {
+        resolve_base_type_at(inner, manifest, position)?
+    };
 
     let result = pattern.replace("{T}", &resolved_inner);
     Ok(Some(result))
+}
+
+/// The container a `@json` mapping produces: its argument is a type the user
+/// wrote, not a neutral type.
+const JSON_TYPED_CONTAINER: &str = "json_typed";
+
+/// Resolve the argument of `json_typed<...>`.
+///
+/// A neutral type name (`string`, `enum::status`) resolves as everywhere else.
+/// Anything else is the user's own type, spelled in the target language
+/// (`Vec<Item>`, `models.Payload`, `crate::models::Payload`, `[]Item`), and is
+/// emitted as written.
+fn resolve_json_typed_inner<'a>(
+    inner: &str,
+    manifest: &'a BackendManifest,
+    position: TypePosition,
+) -> Result<Cow<'a, str>, BackendError> {
+    match resolve_base_type_at(inner, manifest, position) {
+        Err(BackendError::UnknownType(_) | BackendError::UnknownContainer(_)) => Ok(Cow::Owned(inner.to_string())),
+        resolved => resolved,
+    }
 }
 
 /// Wrap a resolved type in the nullable container pattern.
@@ -357,6 +416,30 @@ mod tests {
     }
 
     #[test]
+    fn test_json_typed_container_emits_a_user_written_type_as_written() {
+        let m = test_manifest();
+        for written in [
+            "Vec<Item>",
+            "Option<Vec<Item>>",
+            "HashMap<String, Item>",
+            "models.Payload",
+            "crate::models::Payload",
+            "Item[]",
+            "[]Item",
+        ] {
+            assert_eq!(
+                resolve_type(&format!("json_typed<{written}>"), &m, false).unwrap(),
+                format!("sqlx::types::Json<{written}>"),
+                "{written}"
+            );
+        }
+        assert_eq!(
+            resolve_type("array<json_typed<Vec<Item>>>", &m, false).unwrap(),
+            "Vec<sqlx::types::Json<Vec<Item>>>"
+        );
+    }
+
+    #[test]
     fn test_json_nested_container() {
         let m = test_manifest();
         assert_eq!(
@@ -377,6 +460,27 @@ mod tests {
         let result = resolve_type("nonexistent_type", &m, false);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), BackendError::UnknownType(_)));
+    }
+
+    #[test]
+    fn test_param_type_pair_uses_the_param_container_at_every_depth() {
+        let mut m = test_manifest();
+        m.types
+            .containers
+            .insert("array_param".to_string(), "ReadonlyVec<{T}>".to_string());
+
+        let (full, base) = resolve_param_type_pair("array<array<int32>>", &m, true).unwrap();
+        assert_eq!(full, "Option<ReadonlyVec<ReadonlyVec<i32>>>");
+        assert_eq!(base, "ReadonlyVec<ReadonlyVec<i32>>");
+        assert_eq!(resolve_type("array<array<int32>>", &m, false).unwrap(), "Vec<Vec<i32>>");
+    }
+
+    #[test]
+    fn test_param_type_pair_falls_back_to_the_plain_container() {
+        let m = test_manifest();
+
+        let (full, _) = resolve_param_type_pair("array<int32>", &m, false).unwrap();
+        assert_eq!(full, "Vec<i32>");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 GEM
   remote: https://rubygems.org/
   specs:
-    bigdecimal (4.1.2)
-    trilogy (2.12.6)
+    bigdecimal (4.1.4)
+    trilogy (2.13.3)
       bigdecimal
 
 PLATFORMS
@@ -14,8 +14,8 @@ DEPENDENCIES
   trilogy
 
 CHECKSUMS
-  bigdecimal (4.1.2) sha256=53d217666027eab4280346fba98e7d5b66baaae1b9c3c1c0ffe89d48188a3fbd
-  trilogy (2.12.6) sha256=2e0f97092150c92fec41acc304c382ad52f5ea98e1eb11073e4f501f80159cf7
+  bigdecimal (4.1.4) sha256=786b23cdc1f7d300c68400d618781cf8c812a5eceb657e7792774569a8cae593
+  trilogy (2.13.3) sha256=02a2cfc1506b14dd8cf2d9956c157dcc534e157537baf384607a68f60fb10b7d
 
 BUNDLED WITH
   4.0.7

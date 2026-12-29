@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-psycopg3 engine=redshift schema=sch2:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-psycopg3 engine=redshift schema=sch3:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 import uuid  # noqa: F401
@@ -184,7 +184,7 @@ RETURNING id, name, email, status, created_at""",
     )
 
 
-async def update_user_email(conn: AsyncConnection, *, email: str, id: int) -> None:
+async def update_user_email(conn: AsyncConnection, *, email: str | None, id: int) -> None:
     """Execute UpdateUserEmail query."""
     await conn.execute(
         """UPDATE users SET email = %(email)s WHERE id = %(id)s""",

@@ -1,18 +1,26 @@
 [package]
 name = "scythe-cli"
-version = "0.18.2"
+version = "0.23.0"
 edition = "2024"
 license = "MIT"
 description = "CLI for scythe -- SQL-to-code generator with linting and formatting"
 repository = "https://github.com/Goldziher/scythe"
-homepage = "https://goldziher.github.io/scythe"
 documentation = "https://goldziher.github.io/scythe"
-authors = ["Na'aman Hirschfeld"]
+authors = ["Na'aman Hirschfeld <nhirschfeld@gmail.com>"]
 keywords = ["sql", "codegen", "cli", "database", "sqlc"]
 categories = ["command-line-utilities", "database"]
 
-# ~keep cargo-binstall support: goreleaser names assets `scythe-{target}` (ProjectName,
-# ~keep not the `scythe-cli` crate name) and ships tar.gz on unix but a .zip on windows,
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE*",
+    "/src/**",
+]
+
+# ~keep cargo-binstall support: the release archives are named `scythe-{target}`
+# ~keep (ProjectName, not the `scythe-cli` crate name) and ship tar.gz on unix but a
+# ~keep .zip on windows,
 # ~keep so pin the URL and bin-dir explicitly and let `{ archive-suffix }` pick the right
 # ~keep extension per target. Binary sits at the archive root.
 # ~keep See https://github.com/cargo-bins/cargo-binstall/blob/main/SUPPORT.md
@@ -40,19 +48,22 @@ live-tests = []
 ahash = { version = "0.8", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
+mysql_async = { version = "0.37", features = ["default-rustls"] }
 regex = "1"
-scythe-backend = { path = "../scythe-backend", version = "0.18.2" }
-scythe-codegen = { path = "../scythe-codegen", version = "0.18.2" }
-scythe-core = { path = "../scythe-core", version = "0.18.2" }
-scythe-inspect = { path = "../scythe-inspect", version = "0.18.2" }
-scythe-lint = { path = "../scythe-lint", version = "0.18.2" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+scythe-backend = { path = "../scythe-backend", version = "0.23.0" }
+scythe-codegen = { path = "../scythe-codegen", version = "0.23.0" }
+scythe-core = { path = "../scythe-core", version = "0.23.0" }
+scythe-inspect = { path = "../scythe-inspect", version = "0.23.0" }
+scythe-lint = { path = "../scythe-lint", version = "0.23.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-sqlparser = "0.63"
-tokio = { version = "1", features = ["rt", "macros"] }
+sha2 = "0.11"
+sqlparser = "0.64"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tokio-postgres = "0.7"
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1"
 
 [dev-dependencies]

@@ -7,38 +7,20 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SIZE_CONFIG = ROOT / "release" / "duckdb-binary-sizes.json"
-GORELEASER_CONFIG = ROOT / ".goreleaser.yaml"
-EXPECTED_TARGET_COUNT = 5
+# ~keep The size configuration is the single source of truth for the release matrix:
+# ~keep the publish workflow builds exactly these triples and package-release.sh names
+# ~keep the archives from the same list.
+EXPECTED_TARGET_COUNT = 4
 
 
 def load_config() -> dict[str, Any]:
     return json.loads(SIZE_CONFIG.read_text(encoding="utf-8"))
 
 
-def goreleaser_targets() -> list[str]:
-    targets: list[str] = []
-    in_targets = False
-    targets_indent = 0
-    for line in GORELEASER_CONFIG.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip())
-        if stripped == "targets:":
-            in_targets = True
-            targets_indent = indent
-            continue
-        if not in_targets:
-            continue
-        if stripped and indent <= targets_indent:
-            break
-        if stripped.startswith("- "):
-            targets.append(stripped.removeprefix("- "))
-    return targets
-
-
 def configured_targets(config: dict[str, Any]) -> list[dict[str, Any]]:
     targets = config.get("targets")
     if not isinstance(targets, list):
-        raise ValueError("release size configuration must contain a targets list")
+        raise TypeError("release size configuration must contain a targets list")
     return targets
 
 
@@ -50,9 +32,7 @@ def validate(config: dict[str, Any], selected_target: str | None = None) -> list
     targets = configured_targets(config)
     triples = [target.get("triple") for target in targets]
     if len(targets) != EXPECTED_TARGET_COUNT or len(set(triples)) != EXPECTED_TARGET_COUNT:
-        raise ValueError("release canary must define exactly five unique targets")
-    if triples != goreleaser_targets():
-        raise ValueError("release canary targets must match .goreleaser.yaml in order")
+        raise ValueError("release canary must define exactly four unique targets")
 
     for target in targets:
         triple = target.get("triple")
@@ -61,8 +41,13 @@ def validate(config: dict[str, Any], selected_target: str | None = None) -> list
         observed = target.get("observed_bundled_bytes")
         maximum = target.get("max_bytes")
         if not isinstance(triple, str) or not isinstance(binary, str):
-            raise ValueError("each release target requires string triple and binary fields")
-        if not all(isinstance(value, int) and value > 0 for value in (baseline, observed, maximum)):
+            raise TypeError("each release target requires string triple and binary fields")
+        if not (
+            isinstance(baseline, int)
+            and isinstance(observed, int)
+            and isinstance(maximum, int)
+            and min(baseline, observed, maximum) > 0
+        ):
             raise ValueError(f"{triple} size fields must be positive integers")
         if not baseline < observed <= maximum:
             raise ValueError(f"{triple} sizes must satisfy baseline < observed <= maximum")
@@ -113,7 +98,9 @@ def main() -> None:
     targets = validate(config, selected_target)
 
     if args.command == "validate":
-        print("release canary configuration matches all five GoReleaser targets")
+        print(
+            f"release canary configuration covers all four release targets: {', '.join(t['triple'] for t in targets)}"
+        )
     elif args.command == "matrix":
         print(json.dumps([target["triple"] for target in targets], separators=(",", ":")))
     elif args.command == "targets":
@@ -125,5 +112,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, TypeError, ValueError) as error:
         raise SystemExit(f"release canary: {error}") from error

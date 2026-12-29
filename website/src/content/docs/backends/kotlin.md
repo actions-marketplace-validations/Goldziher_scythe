@@ -10,7 +10,7 @@ Snowflake, Oracle). `kotlin-r2dbc` supports PostgreSQL, MySQL, MariaDB, and SQLi
 supports PostgreSQL only. The examples on this page use PostgreSQL.
 
 Generated files carry a provenance header as their first line, e.g.
-`// scythe:provenance v=0.18.2 backend=kotlin-jdbc engine=postgresql schema=sch1:... queries=q1:...`
+`// scythe:provenance v=0.23.0 backend=kotlin-jdbc engine=postgresql schema=sch1:... queries=q1:...`
 (`integration_tests/kotlin-jdbc/src/main/kotlin/generated/queries.kt:1`).
 
 ## Field naming: `field_case`
@@ -84,13 +84,13 @@ data class GetUserRow(
 )
 ```
 
-### `:one` -- returns `T?`, null on no rows
+### `:one` -- returns `T`, throws on no rows
 
 ```kotlin
 fun getUser(
     conn: Connection,
     id: Int,
-): GetUserRow? {
+): GetUserRow {
     conn.prepareStatement("SELECT id, name, email, created_at FROM users WHERE id = ?").use { ps ->
         ps.setInt(1, id)
         ps.executeQuery().use { rs ->
@@ -104,7 +104,7 @@ fun getUser(
                     created_at = rs.getObject("created_at", OffsetDateTime::class.java),
                 )
             } else {
-                null
+                throw NoSuchElementException("getUser: no rows returned")
             }
         }
     }

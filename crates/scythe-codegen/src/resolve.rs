@@ -1,12 +1,15 @@
+use std::borrow::Cow;
+
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{NamingConfig, field_name, param_name};
-use scythe_backend::types::resolve_type_pair;
+use scythe_backend::types::{resolve_param_type_pair, resolve_type_pair};
 
-use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
+use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, MYSQL_INTEGER_DECIMAL};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 use crate::overrides::{TypeOverride, find_override};
+use crate::system_types::{reject_unbindable, reject_undecodable};
 
 /// Resolve analyzed columns into resolved columns using a backend manifest.
 ///
@@ -19,6 +22,56 @@ use crate::overrides::{TypeOverride, find_override};
 /// table name. A query-level name only ever exists for a single-table `SELECT *`
 /// (`detect_select_star_source`), so building `column_match` from it made a `column =
 /// "table.col"` override a no-op for every other projection (#189).
+/// Whether `name` is already a valid identifier in every target language
+/// (ASCII letter/underscore start, then ASCII alphanumerics/underscores).
+///
+/// Used to decide whether a quoted column can keep its literal name verbatim
+/// or still needs the backend's mangling rule (#296).
+fn is_plain_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// The manifest scalar that holds every value of `column`, where it declares one, else
+/// `neutral_type`. On MySQL and MariaDB the statically typed backends declare an unsigned type for
+/// each width, since the signed type of the same width cannot hold every value and `rust-sqlx`
+/// reads an `UNSIGNED` value into no signed type. A backend without a decimal type declares
+/// `integer_decimal` for a `DECIMAL` that only holds integers.
+fn exact_scalar<'a>(column: &AnalyzedColumn, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
+    let exact = match neutral_type {
+        "int16" if column.sql_type.ends_with(" unsigned") => "uint16",
+        "int32" if column.sql_type.ends_with(" unsigned") => "uint32",
+        "int64" if column.sql_type.ends_with(" unsigned") => "uint64",
+        "decimal" if column.sql_type == MYSQL_INTEGER_DECIMAL => "integer_decimal",
+        _ => return neutral_type,
+    };
+    if neutral_type == column.neutral_type && manifest.types.scalars.contains_key(exact) {
+        exact
+    } else {
+        neutral_type
+    }
+}
+
+/// Whether `sql_type` marks a MySQL parameter whose values a signed 64-bit integer does not cover.
+pub(crate) fn is_mysql_wide_integer(sql_type: &str) -> bool {
+    sql_type == "bigint unsigned" || sql_type == MYSQL_INTEGER_DECIMAL
+}
+
+/// The manifest's `uint64_param` scalar for a parameter compared with or written to a value a
+/// signed 64-bit integer does not cover, where it declares one, else `neutral_type`.
+fn param_scalar<'a>(param: &AnalyzedParam, neutral_type: &'a str, manifest: &BackendManifest) -> &'a str {
+    let wide = neutral_type == "int64" && param.sql_type.as_deref().is_some_and(is_mysql_wide_integer);
+    if wide && manifest.types.scalars.contains_key("uint64_param") {
+        "uint64_param"
+    } else {
+        neutral_type
+    }
+}
+
 pub fn resolve_columns(
     columns: &[AnalyzedColumn],
     manifest: &BackendManifest,
@@ -31,10 +84,20 @@ pub fn resolve_columns(
                 Some(ref relation) => format!("{relation}.{}", col.name),
                 None => String::new(),
             };
-            let effective_neutral_type =
-                find_override(overrides, &column_match, &col.neutral_type).unwrap_or(&col.neutral_type);
+            let overridden = find_override(overrides, &column_match, &col.neutral_type);
+            // An override naming the column's own neutral type asks for exactly that type.
+            let is_overridden = overridden.is_some();
+            let effective_neutral_type = overridden.unwrap_or(Cow::Borrowed(&col.neutral_type));
+            if *effective_neutral_type == col.neutral_type {
+                reject_undecodable(col, manifest)?;
+            }
+            let declared_type = if is_overridden {
+                &effective_neutral_type
+            } else {
+                exact_scalar(col, &effective_neutral_type, manifest)
+            };
 
-            let (full_type, lang_type) = resolve_type_pair(effective_neutral_type, manifest, col.nullable)
+            let (full_type, lang_type) = resolve_type_pair(declared_type, manifest, col.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(
@@ -42,9 +105,21 @@ pub fn resolve_columns(
                         format!("type resolution failed for column '{}': {}", col.name, e),
                     )
                 })?;
+            // A quoted identifier keeps its literal casing at runtime, so a
+            // field-case transform would desynchronize the declared field from
+            // the driver's key -- but only for a target that reads the row as
+            // an object keyed by the column label (TypeScript, which does not
+            // sanitize). A sanitizing target mangles the name and emits a
+            // rename (e.g. sqlx's `#[sqlx(rename = ...)]`) instead, so it must
+            // stay on `field_name` (#296).
+            let field_name = if col.quoted && !manifest.naming.sanitize_field_names && is_plain_identifier(&col.name) {
+                col.name.clone()
+            } else {
+                field_name(&col.name, &manifest.naming).into_owned()
+            };
             Ok(ResolvedColumn {
                 name: col.name.clone(),
-                field_name: field_name(&col.name, &manifest.naming).into_owned(),
+                field_name,
                 lang_type,
                 full_type,
                 neutral_type: effective_neutral_type.to_string(),
@@ -93,11 +168,20 @@ pub fn resolve_params(
                 None if !source_table.is_empty() => format!("{}.{}", source_table, param.name),
                 None => String::new(),
             };
-            let effective_neutral_type =
-                find_override(overrides, &column_match, &param.neutral_type).unwrap_or(&param.neutral_type);
+            let overridden = find_override(overrides, &column_match, &param.neutral_type);
+            let is_overridden = overridden.is_some();
+            let effective_neutral_type = overridden.unwrap_or(Cow::Borrowed(&param.neutral_type));
+            if *effective_neutral_type == param.neutral_type {
+                reject_unbindable(param, manifest)?;
+            }
+            let declared_type = if is_overridden {
+                &effective_neutral_type
+            } else {
+                param_scalar(param, &effective_neutral_type, manifest)
+            };
 
-            let (full_type, lang_type) = resolve_type_pair(effective_neutral_type, manifest, param.nullable)
-                .map(|(f, l)| (f.into_owned(), l.into_owned()))
+            let (full_type, lang_type) = resolve_param_type_pair(declared_type, manifest, param.nullable)
+                .map(|(f, l)| (nullable_union(f.into_owned()), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(
                         ErrorCode::InternalError,
@@ -124,6 +208,14 @@ pub fn resolve_params(
     )?;
 
     Ok(resolved)
+}
+
+/// PHP has no `?T` shorthand for a union: a nullable `int|string` is `int|string|null`.
+fn nullable_union(full_type: String) -> String {
+    match full_type.strip_prefix('?') {
+        Some(union) if union.contains('|') => format!("{union}|null"),
+        _ => full_type,
+    }
 }
 
 /// Every `"table.column"` reference actually present across a set of analyzed params, keyed
@@ -395,6 +487,7 @@ mod tests {
             nullable: false,
             position,
             source_relation: None,
+            sql_type: None,
         }
     }
 
@@ -409,6 +502,7 @@ mod tests {
             nullable: false,
             position,
             source_relation: Some(relation.to_string()),
+            sql_type: None,
         }
     }
 

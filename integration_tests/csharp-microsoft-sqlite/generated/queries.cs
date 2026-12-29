@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=csharp-microsoft-sqlite engine=sqlite schema=sch2:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=csharp-microsoft-sqlite engine=sqlite schema=sch3:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
 #nullable enable
 
 using System.Threading.Tasks;
@@ -108,7 +108,7 @@ public static async Task CreateUser(SqliteConnection conn, string name, string? 
     await cmd.ExecuteNonQueryAsync();
 }
 
-public static async Task UpdateUserEmail(SqliteConnection conn, string email, long id) {
+public static async Task UpdateUserEmail(SqliteConnection conn, string? email, long id) {
     await using var cmd = new SqliteCommand(@"UPDATE users SET email = ?1 WHERE id = ?2", conn);
     cmd.Parameters.AddWithValue("?1", email);
     cmd.Parameters.AddWithValue("?2", id);

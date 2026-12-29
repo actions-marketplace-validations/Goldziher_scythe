@@ -318,11 +318,12 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         if matches!(analyzed.command, QueryCommand::Batch) {
             let batch_fn_name = format!("{}_batch", func_name);
@@ -470,6 +471,9 @@ impl CodegenBackend for TokioPostgresBackend {
         let _ = writeln!(out, "        match self {{");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_rust_string(value)
+                .replace('{', "{{")
+                .replace('}', "}}");
             let _ = writeln!(
                 out,
                 "            {}::{} => write!(f, \"{}\"),",
@@ -487,6 +491,7 @@ impl CodegenBackend for TokioPostgresBackend {
         let _ = writeln!(out, "        match s {{");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_rust_string(value);
             let _ = writeln!(out, "            \"{}\" => Ok({}::{}),", value, type_name, variant);
         }
         let _ = writeln!(out, "            _ => Err(format!(\"unknown variant: {{}}\", s)),");
@@ -592,11 +597,12 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_refs: String = if params.is_empty() {
             "&[]".to_string()

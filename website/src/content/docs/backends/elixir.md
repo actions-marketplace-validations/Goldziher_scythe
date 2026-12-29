@@ -55,7 +55,7 @@ functions live together in a separate `Scythe.Queries` module. Postgrex uses the
 (`integration_tests/elixir-postgrex/generated/queries.ex:1-3,17-28,141-152`):
 
 ```elixir
-# scythe:provenance v=0.18.2 backend=elixir-postgrex engine=postgresql schema=sch1:... queries=q1:...
+# scythe:provenance v=0.23.0 backend=elixir-postgrex engine=postgresql schema=sch1:... queries=q1:...
 defmodule GetUserRow do
   @moduledoc "Row type for GetUser queries."
 
@@ -139,7 +139,7 @@ separate top-level modules
 `integration_tests/elixir-ecto/generated/queries.ex:1-3,17-41`):
 
 ```elixir
-# scythe:provenance v=0.18.2 backend=elixir-ecto engine=postgresql schema=sch1:... queries=q1:...
+# scythe:provenance v=0.23.0 backend=elixir-ecto engine=postgresql schema=sch1:... queries=q1:...
 defmodule Scythe.Queries do
 
 defmodule GetUserRow do
@@ -243,8 +243,7 @@ encoding, since tds's `:boolean` encoder accepts only integers or bitstrings, no
 
 ## Jamdb Oracle
 
-Backend: `elixir-jamdb` | Library: [jamdb_oracle](https://hex.pm/packages/jamdb_oracle) (alias:
-`jamdb`) | Engine: Oracle
+Backend: `elixir-jamdb` | Library: [jamdb_oracle](https://hex.pm/packages/jamdb_oracle) (alias: `jamdb`) | Engine: Oracle
 
 Query functions call `Jamdb.Oracle.query/3`. Placeholders are rewritten from `$1`, `$2`, ... to
 Oracle-style `:1`, `:2`, ... bind variables before the SQL string is emitted

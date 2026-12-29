@@ -104,6 +104,10 @@ impl CodegenBackend for CsharpSnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         "#nullable enable\n\nusing System.Data;\nusing Snowflake.Data.Client;\n\npublic static class Queries {"
             .to_string()
@@ -138,8 +142,14 @@ impl CodegenBackend for CsharpSnowflakeBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_pg_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |_| "?".to_string(),
         ));
         let mut out = String::new();
@@ -354,8 +364,14 @@ impl CodegenBackend for CsharpSnowflakeBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_pg_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |_| "?".to_string(),
         ));
 
@@ -627,6 +643,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 scythe_core::analyzer::AnalyzedParam {
                     name: "total".to_string(),
@@ -634,6 +651,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
                 scythe_core::analyzer::AnalyzedParam {
                     name: "notes".to_string(),
@@ -641,6 +659,7 @@ mod tests {
                     nullable: true,
                     position: 3,
                     source_relation: None,
+                    sql_type: None,
                 },
             ];
             aq.deprecated = None;

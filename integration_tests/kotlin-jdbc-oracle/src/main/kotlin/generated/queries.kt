@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=kotlin-jdbc engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=kotlin-jdbc engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
 package generated
 
 import java.math.BigDecimal
@@ -330,7 +330,7 @@ fun createUser(
 
 fun updateUserEmail(
     conn: Connection,
-    email: String,
+    email: String?,
     id: Long,
 ) {
     conn.prepareStatement("UPDATE users SET email = ? WHERE id = ?").use { ps ->

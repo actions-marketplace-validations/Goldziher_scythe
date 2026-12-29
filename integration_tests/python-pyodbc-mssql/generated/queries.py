@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-pyodbc engine=mssql schema=sch2:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-pyodbc engine=mssql schema=sch3:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 from dataclasses import dataclass
@@ -182,7 +182,7 @@ VALUES (?, ?, ?, ?)""",
     )
 
 
-def update_user_email(conn: pyodbc.Connection, *, email: str, id: int) -> None:
+def update_user_email(conn: pyodbc.Connection, *, email: str | None, id: int) -> None:
     """Execute UpdateUserEmail query."""
     cursor = conn.cursor()
     cursor.execute("""UPDATE users SET email = ? WHERE id = ?""", (email, id))

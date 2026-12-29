@@ -1,20 +1,19 @@
 ---
+description: Generate type-safe database access code from annotated SQL; configure scythe.toml, select drivers, lint or format SQL, and migrate sqlc projects.
 name: scythe
-description: >-
-  Generate type-safe database access code from annotated SQL queries in 10
-  languages across 10 databases. Use when writing SQL with scythe annotations,
-  configuring scythe.toml, choosing backends, linting/formatting SQL, or
-  integrating scythe into a project.
 license: MIT
-metadata:
-  author: Goldziher
-  version: "0.6.0"
-  repository: https://github.com/Goldziher/scythe
 ---
+
+<!--
+AI-RULEZ :: GENERATED FILE — DO NOT EDIT
+Content-Hash: blake3:41489fbdf31a08f1492417bcc931260427308fca5b5394a560734599c695b171
+Source-Hash: blake3:1cc5c40ba474e96b2890e03392499dc001017b900dbb13a7c69029bbaf02b9cc
+Schema-Version: v1
+-->
 
 # Scythe SQL-to-Code Generator
 
-Scythe compiles annotated SQL into type-safe database access code. You write SQL queries with annotations, scythe generates the boilerplate -- structs, functions, type mappings -- in 10 languages across 10 databases with 56 backends. Built-in linting (59 rules) and formatting catch SQL bugs before they ship.
+Scythe compiles annotated SQL into type-safe database access code. You write SQL queries with annotations, scythe generates the boilerplate -- structs, functions, type mappings -- for Rust, Python, TypeScript, JavaScript, Go, Java, Kotlin, C#, Elixir, Ruby and PHP across ten database engines. Built-in linting and formatting catch SQL bugs before they ship.
 
 Use this skill when:
 
@@ -69,33 +68,49 @@ scythe generate
 ## CLI Commands
 
 ```bash
-scythe generate [--config <path>]              # Generate code (default: scythe.toml)
+scythe generate [--config <path>] [--strict]   # Generate code (default: scythe.toml)
 scythe check [--config <path>]                 # Validate SQL without generating
 scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
-scythe fmt [--config <path>] [--check] [files] # Format SQL files
+scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
+scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL, MySQL or SQLite migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
 | Flag | Commands | Description |
 |------|----------|-------------|
-| `-c, --config` | all | Path to config file (default: `scythe.toml`) |
+| `-c, --config` | all except `migrate [sqlc_config]` | Path to config file (default: `scythe.toml`) |
 | `--fix` | lint | Auto-fix violations |
+| `--exclude <glob>` | fmt | Leave matching files untouched; repeatable, adds to `[fmt] exclude` |
+| `--strict` | generate | Run the `check` query rules before writing anything; exit 2 on error-severity findings (also `strict = true` under `[scythe]`) |
+| `--validate-output` | generate | Validate each target's output with the language's real compiler/linter; exit 2 on failure |
+| `--allow-output-escape` | generate | Allow a `[[sql.gen]]` `output` outside the project root |
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
+| `--check` | snapshot | Compare the `--output` file with the live schema instead of writing it; exit 2 when stale |
+| `--schema`, `--exclude-schema`, `--exclude`, `--comments` | snapshot | Pick the schemas and objects written (objects matching `[check] ignore_objects`, and scythe's `scythe_schema_migrations` table, are left out too); `--comments` also writes `COMMENT ON` |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
+| `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
+| `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL, up files only) |
+| `--if-exists` | migrate baseline (with `--from`) | Exit 0 and record nothing when the other tool's history table does not exist |
+| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history with gaps; the gap files stay pending |
+| `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |
+| `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
-| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |
-| `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
+| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |
+| `-o, --output` | check, lint, audit, inspect, snapshot | Write findings, or the snapshot DDL, to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
+| `--explain-locks` | audit | Print each PostgreSQL DDL statement's lock, what it blocks and whether it rewrites the table; runs no rule |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, 1 on operational failure (unreadable config, unparseable SQL, I/O
-error). `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from`, **3** when `migrate status --check` finds a pending, changed or missing file, 1 on operational failure (unreadable config or I/O error). Query parse and
+analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.
 
@@ -109,38 +124,50 @@ All annotations use `-- @` prefix in SQL comments.
 | Annotation | Required | Description |
 |------------|----------|-------------|
 | `@name QueryName` | Yes | Names the generated function and struct |
-| `@returns :type` | Yes | Return type: `:one`, `:many`, `:exec`, `:exec_result`, `:batch`, `:grouped` |
+| `@returns :type` | Yes | Return type: `:one`, `:opt`, `:many`, `:exec`, `:exec_result`, `:exec_rows`, `:batch`, `:grouped` |
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, col2` | No | Forces columns to be nullable |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
-| `@json col = TypeName` | No | Maps column to typed JSON struct |
+| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
+| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
+| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
+| `@row Name` | No | Names the row type a query returns so queries can share one declaration (TypeScript backends; needs `:one`, `:opt` or `:many`) |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
 
 | Value | Description |
 |-------|-------------|
-| `:one` | Single row (SELECT ... WHERE id = $1) |
+| `:one` | Exactly one row (SELECT ... WHERE id = $1) |
+| `:opt` | Optional row (zero or one) |
 | `:many` | Multiple rows (SELECT ... WHERE status = $1) |
 | `:exec` | No return (INSERT, UPDATE, DELETE) |
-| `:exec_result` | Returns affected row count |
+| `:exec_result` | Driver result or affected count, depending on backend |
+| `:exec_rows` | Affected row count |
 | `:batch` | Bulk execution |
 | `:grouped` | Rows grouped by `@group_by` key |
 
 ### @optional rewriting
 
-`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`.
+`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`. The column side may be a function call, a cast, a parenthesised expression (`(doc ->> 'k')::int = $1`) or a JSON access chain (`doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`).
 
 ```sql
 -- @name SearchUsers
 -- @returns :many
 -- @optional status
--- @optional name_pattern
+-- @optional name
 SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
+
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
+`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
+it or every row changes.
 
 ### @json typed mapping
 
@@ -234,6 +261,13 @@ naming = "warn"
 | Python | `dataclass` (default), `pydantic`, `msgspec` |
 | TypeScript | `interface` (default), `zod` |
 
+### TypeScript options
+
+- `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
+- `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
+- `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
+- `json_types_import = "../types/json"` (not `javascript-*`): imports the types named by `-- @json` annotations with one `import type { ... }` from that module; without it `-- @json payload = SourceThread` leaves `SourceThread` unresolved in the generated file.
+
 ### structs_only option
 
 `structs_only = "true"` emits only row types (interfaces/Zod schemas, enums, composites) and suppresses query functions and the driver import. Supported by `rust-sqlx` and every TypeScript backend (`typescript-postgres`, `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb`, `typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`, `typescript-kysely`). Combine with `row_type = "zod"` for a types-only package with no driver dependency:
@@ -248,146 +282,10 @@ structs_only = "true"
 
 ## Supported Backends
 
-### PostgreSQL
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `rust-sqlx` | Rust | sqlx |
-| `rust-tokio-postgres` | Rust | tokio-postgres |
-| `python-psycopg3` | Python | psycopg3 |
-| `python-asyncpg` | Python | asyncpg |
-| `typescript-postgres` | TypeScript | postgres.js |
-| `typescript-pg` | TypeScript | pg |
-| `typescript-kysely` | TypeScript | Kysely (`PostgresDialect`) |
-| `javascript-postgres` | JavaScript | postgres.js (JSDoc types) |
-| `javascript-pg` | JavaScript | pg (JSDoc types) |
-| `go-pgx` | Go | pgx v5 |
-| `java-jdbc` | Java | JDBC |
-| `java-r2dbc` | Java | R2DBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `kotlin-r2dbc` | Kotlin | R2DBC |
-| `kotlin-exposed` | Kotlin | Exposed |
-| `csharp-npgsql` | C# | Npgsql |
-| `elixir-postgrex` | Elixir | Postgrex |
-| `elixir-ecto` | Elixir | Ecto |
-| `ruby-pg` | Ruby | pg |
-| `php-pdo` | PHP | PDO |
-| `php-amphp` | PHP | AMPHP |
-
-### MySQL
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `rust-sqlx` | Rust | sqlx |
-| `python-aiomysql` | Python | aiomysql |
-| `typescript-mysql2` | TypeScript | mysql2 |
-| `typescript-kysely` | TypeScript | Kysely (`MysqlDialect`) |
-| `javascript-mysql2` | JavaScript | mysql2 (JSDoc types) |
-| `go-database-sql` | Go | database/sql |
-| `java-jdbc` | Java | JDBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `csharp-mysqlconnector` | C# | MySqlConnector |
-| `elixir-myxql` | Elixir | MyXQL |
-| `ruby-mysql2` | Ruby | mysql2 |
-| `ruby-trilogy` | Ruby | Trilogy |
-| `php-pdo` | PHP | PDO |
-| `php-amphp` | PHP | AMPHP |
-
-### SQLite
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `rust-sqlx` | Rust | sqlx |
-| `python-aiosqlite` | Python | aiosqlite |
-| `typescript-better-sqlite3` | TypeScript | better-sqlite3 |
-| `typescript-node-sqlite` | TypeScript | node:sqlite (sync, zero deps) |
-| `typescript-wasm-sqlite` | TypeScript | @sqlite.org/sqlite-wasm (sync) |
-| `typescript-kysely` | TypeScript | Kysely (`SqliteDialect`) |
-| `javascript-better-sqlite3` | JavaScript | better-sqlite3 (JSDoc types, sync) |
-| `go-database-sql` | Go | database/sql |
-| `java-jdbc` | Java | JDBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `csharp-microsoft-sqlite` | C# | Microsoft.Data.Sqlite |
-| `elixir-exqlite` | Elixir | Exqlite |
-| `ruby-sqlite3` | Ruby | sqlite3 |
-| `php-pdo` | PHP | PDO |
-
-`typescript-node-sqlite` and `typescript-wasm-sqlite` generate synchronous code -- plain `export function`, no `async`, no `Promise` -- unlike every other TypeScript backend ([#66](https://github.com/Goldziher/scythe/issues/66)). `typescript-node-sqlite` requires `--experimental-sqlite` on Node 22 and is unflagged from Node 23.4 onward; generated code needs Node 23.4+ to run without the flag.
-
-`javascript-postgres`, `javascript-pg`, `javascript-mysql2`, and `javascript-better-sqlite3` are a JSDoc emit mode on the matching TypeScript backend, not separate backends ([#81](https://github.com/Goldziher/scythe/issues/81)). Output is `queries.js`: plain ESM, no driver import (handles are typed inline as `import("pg").PoolClient` in `@param`), row types as `@typedef {object}` with nullable columns always `{T | null}`. `row_type = "zod"`, `outer_join_unions`, and `field_case = "camelCase"` are hard errors there -- each needs TypeScript-only syntax; `structs_only` and `field_case = "snake_case"` work. No other TypeScript backend has a JavaScript counterpart.
-
-### DuckDB
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `python-duckdb` | Python | duckdb |
-| `typescript-duckdb` | TypeScript | duckdb-node |
-| `go-database-sql` | Go | database/sql |
-| `java-jdbc` | Java | JDBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-
-### CockroachDB
-
-CockroachDB uses PostgreSQL backends with `engine = "cockroachdb"`:
-`rust-sqlx`, `python-psycopg3`, `typescript-pg`, `go-pgx`, `java-jdbc`, `kotlin-jdbc`, `csharp-npgsql`, `ruby-pg`, `php-pdo`, `php-amphp`, `elixir-postgrex`.
-
-### MSSQL
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `rust-tiberius` | Rust | tiberius |
-| `python-pyodbc` | Python | pyodbc |
-| `typescript-mssql` | TypeScript | mssql (tedious) |
-| `typescript-kysely` | TypeScript | Kysely (`MssqlDialect`, tedious+tarn) |
-| `go-database-sql` | Go | go-mssqldb |
-| `java-jdbc` | Java | JDBC |
-| `java-r2dbc` | Java | R2DBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `kotlin-r2dbc` | Kotlin | R2DBC |
-| `csharp-sqlclient` | C# | Microsoft.Data.SqlClient |
-| `ruby-tiny-tds` | Ruby | tiny_tds |
-| `php-pdo` | PHP | PDO |
-| `elixir-tds` | Elixir | tds |
-
-### Oracle
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `rust-sibyl` | Rust | sibyl |
-| `python-oracledb` | Python | oracledb |
-| `typescript-oracledb` | TypeScript | oracledb |
-| `go-godror` | Go | godror |
-| `java-jdbc` | Java | JDBC |
-| `java-r2dbc` | Java | R2DBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `kotlin-r2dbc` | Kotlin | R2DBC |
-| `csharp-oracle` | C# | ODP.NET |
-| `ruby-oci8` | Ruby | ruby-oci8 |
-| `elixir-jamdb` | Elixir | jamdb_oracle |
-
-`php-pdo` does not support Oracle (no `oci` engine mapping) despite PDO's own OCI driver; there is no `php-pdo` Oracle backend.
-
-### MariaDB
-
-MariaDB uses MySQL drivers with MariaDB-specific type resolution:
-`rust-sqlx`, `python-aiomysql`, `typescript-mysql2`, `typescript-kysely`, `javascript-mysql2`, `go-database-sql`, `java-jdbc`, `kotlin-jdbc`, `csharp-mysqlconnector`, `elixir-myxql`, `ruby-mysql2`, `ruby-trilogy`, `php-pdo`, `php-amphp`.
-
-### Redshift
-
-Redshift uses PostgreSQL backends with `engine = "redshift"`:
-`rust-sqlx`, `rust-tokio-postgres`, `python-psycopg3`, `python-asyncpg`, `typescript-pg`, `typescript-postgres`, `typescript-kysely`, `javascript-pg`, `javascript-postgres`, `go-pgx`, `java-jdbc`, `kotlin-jdbc`, `csharp-npgsql`, `elixir-postgrex`, `ruby-pg`, `php-pdo`.
-
-### Snowflake
-
-| Backend | Language | Library |
-|---------|----------|---------|
-| `python-snowflake` | Python | snowflake-connector-python |
-| `typescript-snowflake` | TypeScript | snowflake-sdk |
-| `go-gosnowflake` | Go | gosnowflake |
-| `java-jdbc` | Java | JDBC |
-| `kotlin-jdbc` | Kotlin | JDBC |
-| `csharp-snowflake` | C# | Snowflake.Data |
-| `php-pdo` | PHP | PDO |
+Use exact backend identifiers from [references/backends.md](references/backends.md).
+That reference covers each engine, aliases, synchronous SQLite output, JavaScript
+JSDoc mode and option restrictions. Driver dependencies belong to the generated
+application; installing this skills-only plugin does not install Scythe or drivers.
 
 ## Type System
 
@@ -438,9 +336,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-23 built-in scythe lint rules + 35 audit rules = 58 built-in, plus sqruff's 69 style rules via integration.
+25 built-in scythe lint rules + 57 audit rules = 82 built-in, plus sqruff's 69 style rules via integration. The 57 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 39 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 58. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 82. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories
@@ -489,7 +387,7 @@ drift = "off"           # skip schema drift checking
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.18.2
+    rev: v0.23.0
     hooks:
       - id: scythe-fmt       # Format SQL files
       - id: scythe-lint      # Lint SQL with auto-fix
@@ -502,7 +400,7 @@ repos:
 ## Common Pitfalls
 
 1. **Missing `@returns`**: Every query needs both `@name` and `@returns` annotations.
-2. **`:one` vs `:many`**: Use `:one` only for queries guaranteed to return 0-1 rows (WHERE id = $1). `:one` returns `Option<T>` / `T | null`.
+2. **`:one` vs `:many`**: Use `:one` when a missing row is an error and `:opt` for zero-or-one rows. `:opt` returns `Option<T>` / `T | null`.
 3. **LEFT JOIN nullability**: Columns from the right side of LEFT JOIN are always nullable. Use `@nonnull` to override if you know better.
 4. **`@optional` parameter names**: Must match a parameter in the query. Typos produce errors.
 5. **Engine mismatch**: Backend must support the configured engine (e.g., `python-asyncpg` only works with `postgresql`).
@@ -515,7 +413,7 @@ Detailed reference files for specific topics:
 
 - **[Configuration Reference](references/configuration.md)** -- Full scythe.toml reference
 - **[Annotations Reference](references/annotations.md)** -- All annotations with examples
-- **[Backends Reference](references/backends.md)** -- All 56 backend names with engine support
+- **[Backends Reference](references/backends.md)** -- All 62 canonical backend names with engine support
 - **[Lint Rules Reference](references/lint-rules.md)** -- All rules with codes and examples
 - **[CLI Reference](references/cli-reference.md)** -- All commands, flags, exit codes
 

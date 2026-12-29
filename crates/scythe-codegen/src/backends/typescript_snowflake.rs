@@ -15,7 +15,7 @@ use crate::backends::typescript_common::{
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct, generate_ts_many_row_remap,
     generate_ts_one_row_remap, generate_ts_union_row_struct, generate_zod_grouped_structs, generate_zod_row_struct,
     generate_zod_union_row_struct, js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access,
-    ts_member_access, ts_property_key, ts_row_not_found_throw,
+    ts_member_access, ts_property_key, ts_row_not_found_throw, ts_variant_query,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-snowflake.toml");
@@ -114,6 +114,10 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         // ~keep See the `js_mode` field doc: unlike every other `javascript-*`
         // backend's `file_header` (which returns `String::new()` -- see
@@ -172,6 +176,10 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         Ok(generate_ts_interface_row_struct(struct_name, query_name, columns))
     }
 
+    fn supports_sql_variants(&self) -> bool {
+        true
+    }
+
     fn generate_query_fn(
         &self,
         analyzed: &AnalyzedQuery,
@@ -187,12 +195,25 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
-
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
-            |_| "?".to_string(),
-        ));
+        let variant = ts_variant_query(
+            analyzed,
+            &super::rewrite_placeholders(
+                &super::clean_sql_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                )?,
+                self.sql_dialect(),
+                |_| "?".to_string(),
+            ),
+            self.sql_dialect(),
+            true,
+            ("conn", "Connection"),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -212,7 +233,9 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
             }
         };
 
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), "Connection".to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 
@@ -462,8 +485,15 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |_n| "?".to_string()));
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
+            "?".to_string()
+        }));
 
         let param_list = params
             .iter()
@@ -666,14 +696,29 @@ impl TypescriptSnowflakeBackend {
         const BINDS_TYPE: &str = "import(\"snowflake-sdk\").Binds";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
+        let variant = ts_variant_query(
+            analyzed,
+            &super::rewrite_placeholders(
+                &super::clean_sql_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                )?,
+                self.sql_dialect(),
+                |_| "?".to_string(),
+            ),
+            self.sql_dialect(),
+            false,
+            ("conn", CONN_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
-            |_| "?".to_string(),
-        ));
-
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), CONN_TYPE.to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 
@@ -899,8 +944,15 @@ impl TypescriptSnowflakeBackend {
         const BINDS_TYPE: &str = "import(\"snowflake-sdk\").Binds";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |_n| "?".to_string()));
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
+            "?".to_string()
+        }));
 
         let sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), CONN_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -994,6 +1046,7 @@ impl TypescriptSnowflakeBackend {
 mod tests {
     use super::TypescriptSnowflakeBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1080,7 +1133,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1110,7 +1163,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1355,13 +1408,7 @@ mod tests {
             aq.command = QueryCommand::Exec;
             aq.sql = "DELETE FROM users WHERE id = $1".to_string();
             aq.columns = vec![];
-            aq.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            aq.params = vec![id_param()];
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1519,6 +1566,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "email".to_string(),
@@ -1526,6 +1574,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ],
         );
@@ -1565,6 +1614,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1651,7 +1701,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export async function getSession(conn) {"),
+            query_fn.contains("export async function getSession(conn, id) {"),
             "no type annotations on a plain .js signature; got:\n{query_fn}"
         );
         assert!(
@@ -1659,8 +1709,8 @@ mod tests {
             "must not use a TS `as` assertion; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("binds: /** @type {import(\"snowflake-sdk\").Binds} */ (/** @type {unknown} */ ([])),"),
-            "binds must route through the unknown hop, even with no params; got:\n{query_fn}"
+            query_fn.contains("binds: /** @type {import(\"snowflake-sdk\").Binds} */ (/** @type {unknown} */ ([id])),"),
+            "binds must route through the unknown hop; got:\n{query_fn}"
         );
         assert!(
             query_fn.contains("if (rows.length === 0) {\n\t\tthrow new Error(\"no row found for query: GetSession\");"),
@@ -1702,13 +1752,7 @@ mod tests {
             aq.command = QueryCommand::Exec;
             aq.sql = "DELETE FROM users WHERE id = $1".to_string();
             aq.columns = vec![];
-            aq.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            aq.params = vec![id_param()];
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1747,6 +1791,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "id".to_string(),
@@ -1754,6 +1799,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ];
             aq.deprecated = None;
@@ -1787,6 +1833,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "name".to_string(),
@@ -1794,6 +1841,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ],
         );

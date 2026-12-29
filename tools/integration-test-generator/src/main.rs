@@ -26,6 +26,18 @@ struct Cli {
     #[arg(long)]
     skip_existing: bool,
 
+    /// Overwrite an existing dependency manifest (`go.mod`, `package.json`,
+    /// `pyproject.toml`, `Cargo.toml`, ...) from its template.
+    ///
+    /// Off by default: those manifests are owned by their ecosystem's package
+    /// manager, which also owns the committed lockfile. Regenerating them from
+    /// a static template reverts dependency bumps and desynchronizes the
+    /// lockfile, which is how `generated-freshness` came to fail on every
+    /// backend after a dependabot run. A new project (no manifest on disk)
+    /// still gets one.
+    #[arg(long)]
+    force_deps: bool,
+
     /// Only generate for these backends (comma-separated). If empty, generate all.
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
@@ -33,7 +45,7 @@ struct Cli {
     /// Print backend directory names (one per line) and exit without generating anything.
     ///
     /// This is the manifest of record for `build_backends()` — consumers such as
-    /// `integration_tests/Taskfile.yaml` should derive their backend lists from this
+    /// `integration_tests/mise.toml` should derive their backend lists from this
     /// output instead of hand-maintaining a copy, so the two can never drift.
     #[arg(long)]
     list: bool,
@@ -72,6 +84,9 @@ struct BackendConfig {
 /// backends overridden before this fix.
 const SCHEMA_FILE_OVERRIDES: &[(&str, &str)] = &[("oracle", "schema_full.sql"), ("redshift", "schema_pg_compat.sql")];
 
+/// The backends whose PostgreSQL project also runs `sql/pg_runtime`.
+const RUNTIME_CHECK_BACKENDS: &[&str] = &["csharp-npgsql", "go-pgx", "java-r2dbc", "kotlin-r2dbc"];
+
 /// Context passed to every template render.
 #[derive(Debug, Serialize)]
 struct TemplateContext {
@@ -88,6 +103,8 @@ struct TemplateContext {
     schema_file: String,
     /// Relative path from the backend dir to the queries SQL directory.
     queries_dir: String,
+    /// Whether the project also generates and runs `sql/pg_runtime`.
+    runtime_checks: bool,
 }
 
 impl From<&BackendConfig> for TemplateContext {
@@ -116,6 +133,7 @@ impl From<&BackendConfig> for TemplateContext {
                 .map(|(_, file)| file.to_string())
                 .unwrap_or_else(|| "schema.sql".to_string()),
             queries_dir: format!("../sql/{engine_dir}/queries"),
+            runtime_checks: cfg.engine == "postgresql" && RUNTIME_CHECK_BACKENDS.contains(&cfg.backend.as_str()),
         }
     }
 }
@@ -1455,8 +1473,10 @@ fn render_template(env: &Environment<'_>, template_name: &str, context: &Templat
     let tmpl = env
         .get_template(template_name)
         .map_err(|err| format!("template '{template_name}' not found: {err}"))?;
+    // ~keep minijinja 3 removed the blanket `impl From<&T: Serialize> for Value`;
+    // ~keep serializable data now goes through the `value::Serde` wrapper.
     let mut output = tmpl
-        .render(context)
+        .render(minijinja::value::Serde(context))
         .map_err(|err| format!("rendering '{template_name}': {err}"))?;
     if !output.ends_with('\n') {
         output.push('\n');
@@ -1522,8 +1542,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(&test_path, test_content)?;
 
         if env.get_template(&outputs.dep_template).is_ok() {
-            let dep_content = render_template(&env, &outputs.dep_template, &context)?;
-            fs::write(output_dir.join(outputs.dep_filename), dep_content)?;
+            let dep_path = output_dir.join(outputs.dep_filename);
+            if cli.force_deps || !dep_path.exists() {
+                let dep_content = render_template(&env, &outputs.dep_template, &context)?;
+                fs::write(dep_path, dep_content)?;
+            } else {
+                eprintln!(
+                    "keep (package-manager owned): {}/{}",
+                    backend.name, outputs.dep_filename
+                );
+            }
         }
 
         for (tmpl, filename) in &outputs.extra {

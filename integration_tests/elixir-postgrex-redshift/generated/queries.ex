@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=elixir-postgrex engine=redshift schema=sch2:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.23.0 backend=elixir-postgrex engine=redshift schema=sch3:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
 defmodule CreateOrderRow do
   @moduledoc "Row type for CreateOrder queries."
 
@@ -169,7 +169,7 @@ RETURNING id, name, email, status, created_at", [name, email, status]) do
   end
 end
 
-@spec update_user_email(Postgrex.conn(), String.t(), integer()) :: :ok | {:error, term()}
+@spec update_user_email(Postgrex.conn(), String.t() | nil, integer()) :: :ok | {:error, term()}
 def update_user_email(conn, email, id) do
   case Postgrex.query(conn, "UPDATE users SET email = $1 WHERE id = $2", [email, id]) do
     {:ok, _} -> :ok

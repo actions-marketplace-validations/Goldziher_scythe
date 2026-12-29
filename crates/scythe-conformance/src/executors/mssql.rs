@@ -32,11 +32,18 @@ use tiberius::{AuthMethod, Client, Config, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use scythe_core::SqlDialect;
+
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
 
+/// The SQL dialect this driver's schema files are split under.
+const DIALECT: SqlDialect = SqlDialect::MsSql;
+
 #[derive(Debug, thiserror::Error)]
 pub enum MssqlError {
+    #[error("splitting the schema into statements: {0}")]
+    Split(#[source] super::split::SplitError),
     #[error("parsing the sqlserver:// URL: {0}")]
     Url(#[source] url::ParseError),
     #[error("connecting: {0}")]
@@ -123,7 +130,7 @@ impl Executor for MssqlExecutor {
         // T-SQL requires `CREATE TABLE` to be the first statement in its
         // batch, so the schema file cannot be sent as one blob the way
         // Postgres's `batch_execute` or SQLite's `execute_batch` accept it.
-        for statement in super::split_statements(schema_sql) {
+        for statement in super::split::split_statements(schema_sql, &DIALECT).map_err(MssqlError::Split)? {
             self.client.execute(statement, &[]).await.map_err(MssqlError::Query)?;
         }
         Ok(())
@@ -199,6 +206,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::executors::split::split_statements;
 
     #[test]
     fn is_null_reports_true_for_every_absent_value() {
@@ -221,5 +229,24 @@ mod tests {
         // soundness would be wrong in the other direction if this ever
         // started reporting `true`.
         assert!(!is_null(&tiberius::ColumnData::String(Some(Cow::Borrowed("")))));
+    }
+
+    #[test]
+    fn splits_under_the_t_sql_dialect_where_brackets_quote_an_identifier() {
+        let statements = split_statements("CREATE TABLE [a;b] (id INT);\nSELECT 1;", &DIALECT).expect("script splits");
+        assert_eq!(statements, vec!["CREATE TABLE [a;b] (id INT)", "SELECT 1"]);
+    }
+
+    #[test]
+    fn splits_a_script_into_go_batches() {
+        let statements = split_statements(
+            "CREATE TABLE a (id INT)\nGO\nCREATE VIEW v AS SELECT id FROM a\nGO\n",
+            &DIALECT,
+        )
+        .expect("script splits");
+        assert_eq!(
+            statements,
+            vec!["CREATE TABLE a (id INT)", "CREATE VIEW v AS SELECT id FROM a"]
+        );
     }
 }

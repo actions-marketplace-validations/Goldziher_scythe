@@ -5,6 +5,20 @@ use crate::dialect::SqlDialect;
 
 use super::DomainDef;
 
+/// The largest `float(p)` precision, in bits, that is `real`; a larger one is
+/// `double precision`.
+const REAL_MAX_FLOAT_PRECISION: u64 = 24;
+
+/// The type `float(precision)` is: `real` up to [`REAL_MAX_FLOAT_PRECISION`]
+/// bits, `double precision` above it.
+pub(crate) fn float_precision_type(precision: u64) -> &'static str {
+    if precision <= REAL_MAX_FLOAT_PRECISION {
+        "real"
+    } else {
+        "double precision"
+    }
+}
+
 /// Normalize a sqlparser DataType into a lowercase PostgreSQL type string.
 /// Returns (type_string, is_serial).
 pub(crate) fn normalize_data_type(
@@ -28,7 +42,7 @@ pub(crate) fn normalize_data_type(
                 // DESCRIBE TABLE reports the storage behind INT, so a schema
                 // dumped from a live table typed its keys as decimal while the
                 // same table written with INT typed them as int64.
-                "number" if tokens.len() >= 2 && tokens[1] != "0" => {
+                "number" if tokens.len() >= 2 && tokens[1].to_string() != "0" => {
                     return (format!("numeric({},{})", tokens[0], tokens[1]), false);
                 }
                 "number" if tokens.len() >= 2 => return ("number".to_string(), false),
@@ -40,7 +54,7 @@ pub(crate) fn normalize_data_type(
             // `get_domain_base_type` does, so a column's resolved type and
             // its `NOT NULL`-ness never take two different lookup paths
             // that can disagree. See issue #184 (item 3).
-            if let Some(domain) = super::lookup_qualified(domains, &raw, None) {
+            if let Some(domain) = super::lookup_qualified(domains, &raw, super::Scope::new(None, dialect)) {
                 return (domain.base_type.clone(), domain.not_null);
             }
             (raw, false)
@@ -54,30 +68,17 @@ pub(crate) fn normalize_data_type(
 
         DataType::Real | DataType::Float4 => ("real".to_string(), false),
         DataType::DoublePrecision | DataType::Float8 => ("double precision".to_string(), false),
-        DataType::Float(info) => {
+        // MySQL's UNSIGNED numeric qualifier does not change the neutral width, so
+        // `FLOAT UNSIGNED` canonicalizes to the same string as `FLOAT`.
+        DataType::Float(info) | DataType::FloatUnsigned(info) => {
             use sqlparser::ast::ExactNumberInfo;
             match info {
-                ExactNumberInfo::Precision(p) if *p <= 24 => ("real".to_string(), false),
-                ExactNumberInfo::Precision(_) | ExactNumberInfo::PrecisionAndScale(_, _) => {
-                    ("double precision".to_string(), false)
-                }
+                ExactNumberInfo::Precision(p) => (float_precision_type(*p).to_string(), false),
+                ExactNumberInfo::PrecisionAndScale(_, _) => ("double precision".to_string(), false),
                 // ~keep Bare `FLOAT` with no precision: MySQL's bare `FLOAT` is a genuine
                 // 4-byte single-precision type. Every other engine here (PostgreSQL,
                 // MSSQL, Oracle, SQLite, Snowflake) defaults bare `FLOAT` to 8-byte
                 // double precision (equivalent to `FLOAT(53)`).
-                ExactNumberInfo::None if dialect == SqlDialect::MySQL => ("real".to_string(), false),
-                ExactNumberInfo::None => ("double precision".to_string(), false),
-            }
-        }
-        // MySQL's UNSIGNED numeric qualifier does not change the neutral width, so
-        // these canonicalize to the same string as their signed counterparts.
-        DataType::FloatUnsigned(info) => {
-            use sqlparser::ast::ExactNumberInfo;
-            match info {
-                ExactNumberInfo::Precision(p) if *p <= 24 => ("real".to_string(), false),
-                ExactNumberInfo::Precision(_) | ExactNumberInfo::PrecisionAndScale(_, _) => {
-                    ("double precision".to_string(), false)
-                }
                 ExactNumberInfo::None if dialect == SqlDialect::MySQL => ("real".to_string(), false),
                 ExactNumberInfo::None => ("double precision".to_string(), false),
             }
@@ -189,7 +190,7 @@ pub(crate) fn normalize_data_type(
                     let (inner_type, _) = normalize_data_type(inner_dt, domains, dialect);
                     inner_type
                 }
-                ArrayElemTypeDef::Parenthesis(inner_dt) => {
+                ArrayElemTypeDef::Parenthesis(inner_dt) | ArrayElemTypeDef::ParenthesisNotNull(inner_dt) => {
                     let (inner_type, _) = normalize_data_type(inner_dt, domains, dialect);
                     inner_type
                 }
@@ -221,13 +222,19 @@ pub(crate) fn normalize_data_type(
     }
 }
 
+/// The lookup key of one part of an object name: its lowercased identifier, or
+/// `None` for a part that is not an identifier (a function-call part).
+pub(crate) fn object_name_part_key(part: &sqlparser::ast::ObjectNamePart) -> Option<String> {
+    match part {
+        sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.to_lowercase()),
+        _ => None,
+    }
+}
+
 pub(crate) fn object_name_to_key(name: &ObjectName) -> String {
     name.0
         .iter()
-        .map(|part| match part {
-            sqlparser::ast::ObjectNamePart::Identifier(ident) => ident.value.to_lowercase(),
-            _ => String::new(),
-        })
+        .map(|part| object_name_part_key(part).unwrap_or_default())
         .collect::<Vec<_>>()
         .join(".")
 }
@@ -268,10 +275,6 @@ pub(crate) fn object_name_to_raw_name(name: &ObjectName) -> String {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-pub(crate) fn bare_name(key: &str) -> &str {
-    key.rsplit_once('.').map_or(key, |(_, name)| name)
 }
 
 #[cfg(test)]
@@ -464,12 +467,5 @@ mod tests {
         use sqlparser::ast::Ident;
         assert_eq!(ident_to_lower(&Ident::new("FooBar")), "foobar");
         assert_eq!(ident_to_lower(&Ident::with_quote('"', "FooBar")), "FooBar");
-    }
-
-    #[test]
-    fn test_bare_name() {
-        use super::bare_name;
-        assert_eq!(bare_name("public.users"), "users");
-        assert_eq!(bare_name("users"), "users");
     }
 }

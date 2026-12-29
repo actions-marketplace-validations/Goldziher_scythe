@@ -1,9 +1,172 @@
-use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
+use std::ops::ControlFlow;
 
-use crate::errors::ScytheError;
+use sqlparser::ast::{self, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, Visit, Visitor};
 
+use crate::catalog::Catalog;
+use crate::dialect::SqlDialect;
+use crate::errors::{ErrorCode, ScytheError};
+
+use super::expressions::shared_internal_type;
 use super::helpers::*;
+use super::params::filtering_placeholders;
+use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
+use super::type_conversion::datatype_to_neutral;
 use super::types::*;
+
+/// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
+const EXCLUDED_ALIAS: &str = "excluded";
+
+/// Whether `expr` is a bare identifier naming a relation in `scope` — the
+/// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
+/// A source's alias (the table's own name when it has none) is the only name
+/// it answers to: `UPDATE users u SET bio = users` names no relation.
+/// The internal type a set operation's column takes from its two arms.
+fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<String> {
+    let arms = [left, right].map(|column| {
+        TypeInfo::new(column.neutral_type.clone(), column.nullable).with_sql_type(Some(column.sql_type.clone()))
+    });
+    shared_internal_type(&arms)
+}
+
+/// The column references of a predicate that may hold no subquery; the walk
+/// breaks at the first one.
+#[derive(Default)]
+struct ColumnReferences {
+    found: Vec<Expr>,
+    /// Identifiers inside the expression that name something other than a
+    /// column: a composite field or a function's named argument. Matched by
+    /// address, because a column may share the name.
+    other_names: Vec<*const Expr>,
+}
+
+impl Visitor for ColumnReferences {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                if !self.other_names.contains(&std::ptr::from_ref(expr)) {
+                    self.found.push(expr.clone());
+                }
+            }
+            Expr::CompoundFieldAccess { access_chain, .. } => {
+                for access in access_chain {
+                    if let ast::AccessExpr::Dot(field) = access {
+                        self.other_names.push(std::ptr::from_ref(field));
+                    }
+                }
+            }
+            Expr::Function(ast::Function {
+                args: ast::FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &list.args {
+                    if let ast::FunctionArg::ExprNamed { name, .. } = arg {
+                        self.other_names.push(std::ptr::from_ref(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
+    let Expr::Identifier(ident) = expr else {
+        return false;
+    };
+    let name = ident.value.to_lowercase();
+    scope.sources.iter().any(|source| source.alias == name)
+}
+
+/// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
+/// column so a column of an outer-joined `FROM` source stays nullable.
+fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn, item_index: usize) -> AnalyzedColumn {
+    let mut column = AnalyzedColumn::from_type_info(
+        col.name.clone(),
+        TypeInfo::from_scope_column(
+            col.sql_type.clone(),
+            col.neutral_type.clone(),
+            col.base_nullable,
+            &source.alias,
+            source.nullable_from_join,
+            &source.table_name,
+            col.untyped_literal,
+        )
+        .with_database_not_null(col.database_not_null),
+    );
+    column.quoted = col.quoted;
+    column.shadows_input = true;
+    column.origin.wildcard = Some((item_index, source.alias.clone()));
+    label_column(&mut column, col.label.as_deref());
+    column
+}
+
+/// Record the name the database gives `column` when `written` differs from it only in case:
+/// MySQL and SQLite keep the case, and generated code reads the lowercase name.
+fn label_column(column: &mut AnalyzedColumn, written: Option<&str>) {
+    if let Some(written) = written
+        && written != column.name
+        && written.eq_ignore_ascii_case(&column.name)
+    {
+        column.origin.renamed_from = Some(written.to_string());
+    }
+}
+
+/// The name MySQL or SQLite gives the unaliased column reference `expr`: MySQL the one the query
+/// writes, SQLite the one the schema declares.
+fn reference_label(dialect: SqlDialect, expr: &Expr, scope: &Scope) -> Option<String> {
+    let (qualifier, ident) = match expr {
+        Expr::Identifier(ident) => (None, ident),
+        Expr::CompoundIdentifier(parts) => (parts.iter().rev().nth(1), parts.last()?),
+        _ => return None,
+    };
+    match dialect {
+        SqlDialect::MySQL => Some(ident.value.clone()),
+        SqlDialect::SQLite => {
+            let qualifier = qualifier.map(|part| part.value.to_lowercase());
+            let name = &ident.value;
+            scope
+                .sources
+                .iter()
+                .filter(|source| {
+                    qualifier
+                        .as_ref()
+                        .is_none_or(|q| source.alias == *q || source.table_name == *q)
+                })
+                .flat_map(|source| &source.columns)
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| column.label.clone().unwrap_or_else(|| column.name.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The name MySQL or SQLite gives a column aliased `alias`.
+fn alias_label(dialect: SqlDialect, alias: &ast::Ident) -> Option<&str> {
+    matches!(dialect, SqlDialect::MySQL | SqlDialect::SQLite).then_some(alias.value.as_str())
+}
+
+/// Suffix result columns that share a name, keeping the name the database has.
+fn disambiguate_columns(columns: &mut [AnalyzedColumn]) {
+    let written: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    disambiguate_duplicate_names(
+        columns
+            .iter_mut()
+            .filter(|col| col.name != UNNAMED_COLUMN)
+            .map(|col| &mut col.name),
+    );
+    for (column, name) in columns.iter_mut().zip(written) {
+        if column.name != name {
+            column.origin.renamed_from.get_or_insert(name);
+        }
+    }
+}
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
 /// column alias list (`WITH t(a, b) AS ...`). A body projection that carries
@@ -25,8 +188,60 @@ fn apply_cte_alias_columns(
     }
     for (col, alias) in cols.iter_mut().zip(&cte_alias.columns) {
         col.name = alias.name.value.to_lowercase();
+        col.origin.renamed_from = (col.name != alias.name.value).then(|| alias.name.value.clone());
     }
     Ok(cols)
+}
+
+/// The clauses in which a dialect lets a query name its own output columns.
+struct AliasVisibility {
+    in_select_list: bool,
+    in_where: bool,
+    in_having: bool,
+    in_order_expressions: bool,
+}
+
+impl AliasVisibility {
+    fn of(catalog: &Catalog) -> Self {
+        let dialect = catalog.dialect();
+        let engine = catalog.engine().unwrap_or_default();
+        let snowflake = dialect == SqlDialect::Snowflake;
+        let duckdb = engine == "duckdb";
+        let sqlite = dialect == SqlDialect::SQLite;
+        let mysql = dialect == SqlDialect::MySQL;
+        Self {
+            in_select_list: snowflake || duckdb || engine == "redshift",
+            in_where: snowflake || duckdb || sqlite,
+            in_having: snowflake || duckdb || sqlite || mysql,
+            in_order_expressions: snowflake || duckdb || sqlite || mysql,
+        }
+    }
+}
+
+/// The expression a select item projects, when it projects one.
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// Whether a select item is `*` or `t.*`.
+fn is_wildcard_item(item: &SelectItem) -> bool {
+    matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
+}
+
+/// A scope whose only source is a query's own output columns, which is what an
+/// `ORDER BY` over a set operation resolves names against.
+fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
+    Scope {
+        sources: vec![ScopeSource::new(
+            "",
+            "",
+            columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
+            false,
+        )],
+    }
 }
 
 impl<'a> Analyzer<'a> {
@@ -34,6 +249,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         stmt: &Statement,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
+        self.filtering_params = filtering_placeholders(stmt);
         match stmt {
             Statement::Query(query) => {
                 let cols = self.analyze_query(query)?;
@@ -50,6 +266,62 @@ impl<'a> Analyzer<'a> {
             Statement::Delete(delete) => self.analyze_delete(delete),
             _ => Ok((Vec::new(), Vec::new())),
         }
+    }
+
+    /// Apply `-- @type <column> = <neutral>` overrides to a projection before
+    /// unresolved-column rejection. Matching by output column name is
+    /// deliberate: the annotation is an escape hatch the user wrote down, and
+    /// it can name a column the analyzer could not type at all (#300).
+    fn apply_type_overrides(&self, columns: &mut [AnalyzedColumn]) {
+        if self.type_overrides.is_empty() {
+            return;
+        }
+        for column in columns {
+            if let Some(neutral_type) = self.type_overrides.get(&column.name) {
+                column.neutral_type.clone_from(neutral_type);
+                column.untyped_literal = false;
+            }
+        }
+    }
+
+    /// Analyze a subquery that may refer to columns of the query around it
+    /// (`EXISTS (SELECT 1 WHERE b.id = $1)`): `outer` is the scope those
+    /// columns resolve against when the subquery's own scope lacks them.
+    pub(super) fn analyze_subquery(
+        &mut self,
+        query: &ast::Query,
+        outer: &Scope,
+    ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.outer_scopes.push(outer.clone());
+        let result = self.analyze_query(query);
+        self.outer_scopes.pop();
+        result
+    }
+
+    /// [`Self::analyze_subquery`] for a walk that cannot return an error: the
+    /// error is kept in `nested_errors`, where `analyze()` returns it, and the
+    /// subquery has no columns.
+    pub(super) fn analyze_subquery_recording(&mut self, query: &ast::Query, outer: &Scope) -> Vec<AnalyzedColumn> {
+        self.analyze_subquery(query, outer).unwrap_or_else(|err| {
+            self.nested_errors.push(err);
+            Vec::new()
+        })
+    }
+
+    /// Reject an output column that still carries a resolution marker. An error
+    /// from a nested subquery comes first: it is why the marker is there.
+    fn reject_unresolved_output(&mut self, columns: &[AnalyzedColumn]) -> Result<(), ScytheError> {
+        if !self.nested_errors.is_empty() {
+            return Err(self.nested_errors.remove(0));
+        }
+        reject_unresolved_columns(columns)
+    }
+
+    fn show_aliases(&mut self, columns: &[AnalyzedColumn]) {
+        self.visible_aliases.extend(columns.iter().map(|column| {
+            let ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+            (column.name.clone(), ti)
+        }));
     }
 
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -113,8 +385,28 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        let result = self.analyze_set_expr(&query.body)?;
+        let (result, order_scope) = self.analyze_query_body(&query.body)?;
 
+        if let Some(order_by) = &query.order_by
+            && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
+        {
+            let outer_aliases = self.visible_aliases.len();
+            if AliasVisibility::of(self.catalog).in_order_expressions {
+                self.show_aliases(&result);
+            }
+            for ordering in orderings.iter().filter(|o| expr_has_placeholder(&o.expr)) {
+                self.collect_params_from_where(&ordering.expr, &order_scope);
+            }
+            self.visible_aliases.truncate(outer_aliases);
+        }
+
+        self.collect_row_count_params(query);
+
+        Ok(result)
+    }
+
+    /// Register the placeholders of `query`'s own `LIMIT`, `OFFSET` and `FETCH` clauses.
+    fn collect_row_count_params(&mut self, query: &ast::Query) {
         if let Some(ref limit_clause) = query.limit_clause {
             match limit_clause {
                 sqlparser::ast::LimitClause::LimitOffset { limit, offset, .. } => {
@@ -132,7 +424,32 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        Ok(result)
+        // `FETCH FIRST $1 ROWS ONLY` is the standard spelling of `LIMIT $1`. With `PERCENT` the
+        // quantity is a percentage, not a row count, so it is no `int64` limit.
+        if let Some(fetch) = &query.fetch
+            && let Some(quantity) = &fetch.quantity
+        {
+            let (name, neutral_type) = if fetch.percent {
+                ("fetch_percent", "float64")
+            } else {
+                ("limit_val", "int64")
+            };
+            self.collect_param_from_expr(quantity, name, neutral_type);
+        }
+    }
+
+    /// Analyze a query body and return the scope its `ORDER BY` resolves
+    /// names against: the `FROM` sources of a plain `SELECT`, or the output
+    /// columns of any other body (a set operation orders by its result columns).
+    fn analyze_query_body(&mut self, body: &SetExpr) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
+        match body {
+            SetExpr::Select(select) => self.analyze_select_in_scope(select),
+            other => {
+                let columns = self.analyze_set_expr(other)?;
+                let scope = output_columns_scope(&columns);
+                Ok((columns, scope))
+            }
+        }
     }
 
     pub(super) fn analyze_set_expr(&mut self, set_expr: &SetExpr) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -157,16 +474,32 @@ impl<'a> Analyzer<'a> {
                             // kinds (CLOB/NCLOB/BLOB/BFILE) that need non-default handling.
                             // Only fall back to the widened neutral type when the sides
                             // genuinely disagree on the source type.
-                            let sql_type = if lc.sql_type == right_cols[i].sql_type {
+                            let mut sql_type = if let Some(internal) = union_internal_type(lc, &right_cols[i]) {
+                                internal
+                            } else if lc.sql_type == right_cols[i].sql_type {
                                 lc.sql_type.clone()
                             } else {
                                 widened_type.clone()
                             };
+                            let mut widened_type = widened_type;
+                            let arm = |column: &AnalyzedColumn| {
+                                let mut ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+                                ti.sql_type = Some(column.sql_type.clone());
+                                ti
+                            };
+                            if let Some(choice) = self.mysql_integer_choice(&[arm(lc), arm(&right_cols[i])]) {
+                                sql_type = choice.sql_type.unwrap_or_else(|| choice.neutral_type.clone());
+                                widened_type = choice.neutral_type;
+                            }
                             AnalyzedColumn {
                                 name: lc.name.clone(),
                                 sql_type,
                                 neutral_type: widened_type,
                                 nullable: lc.nullable || right_cols[i].nullable,
+                                // No set operation column has a constraint of its own.
+                                inferred_not_null: !(lc.nullable || right_cols[i].nullable),
+                                shadows_input: lc.shadows_input,
+                                origin: lc.origin.clone(),
                                 // ~keep Both arms untyped means nothing resolved this column --
                                 // survive the taint so `analyze()` still rejects it. Either
                                 // arm supplying a real type must clear it, or a NULL arm a
@@ -229,6 +562,21 @@ impl<'a> Analyzer<'a> {
                     .collect();
                 Ok(cols)
             }
+            // `WITH ... INSERT/UPDATE/DELETE` parses as a query whose body is the
+            // data-modifying statement, so it takes the same analysis as the
+            // statement without the CTE (its source `SELECT`, `SET` and `WHERE`
+            // placeholders included) and yields its `RETURNING` columns.
+            SetExpr::Insert(Statement::Insert(insert)) => Ok(self.analyze_insert(insert)?.0),
+            SetExpr::Update(Statement::Update(update)) => Ok(self
+                .analyze_update(
+                    &update.table,
+                    &update.assignments,
+                    &update.from,
+                    &update.selection,
+                    &update.returning,
+                )?
+                .0),
+            SetExpr::Delete(Statement::Delete(delete)) => Ok(self.analyze_delete(delete)?.0),
             _ => Ok(Vec::new()),
         }
     }
@@ -314,41 +662,75 @@ impl<'a> Analyzer<'a> {
         left.to_string()
     }
 
-    pub(super) fn analyze_select(&mut self, select: &ast::Select) -> Result<Vec<AnalyzedColumn>, ScytheError> {
-        let scope = self.build_scope_from_from(&select.from)?;
+    /// Bind the placeholders of one projected expression and infer its type.
+    /// Comparisons and typed function arguments bind first; any placeholder
+    /// they do not reach (`substr(email, $1::int)`, which parses as its own
+    /// `SUBSTRING` node) is then taken from its own cast, or registered untyped
+    /// so analysis asks for one, instead of being left unbound. Only `$N` is
+    /// handled here: a positional `?` is bound by the first pass alone.
+    fn analyze_projected_expr(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
+        self.collect_params_from_where(expr, scope);
+        let ti = self.infer_expr_type(expr, scope);
+        for (number, cast) in expr_numbered_placeholders(expr) {
+            let neutral_type = cast.map(|data_type| datatype_to_neutral(&data_type, self.catalog));
+            self.register_param(number, None, neutral_type, false, None);
+        }
+        ti
+    }
 
-        // ~keep Projection is analyzed before WHERE/HAVING even though the scope-building
-        // FROM clause runs first: `SELECT ... FROM ... WHERE ...` places the
-        // projection ahead of the WHERE/HAVING clauses in the source text, and a
-        // bare `?` placeholder's position is assigned in traversal order (`$N`
-        // placeholders carry their own number and are unaffected). Visiting
-        // WHERE/HAVING first inverted that order and bound a later `?` before an
-        // earlier one (#170).
+    pub(super) fn analyze_select(&mut self, select: &ast::Select) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.analyze_select_in_scope(select).map(|(columns, _)| columns)
+    }
+
+    /// [`Analyzer::analyze_select`], also returning the scope the `SELECT`'s
+    /// `FROM` clause built so the enclosing query can resolve its `ORDER BY`
+    /// against it.
+    fn analyze_select_in_scope(&mut self, select: &ast::Select) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
+        let FromScope { scope, joins } = self.build_from_scope(&select.from)?;
+
+        // ~keep Projection is analyzed before the `ON` predicates and WHERE/HAVING, the
+        // order they are written in, so a `$N` used in several places takes its name
+        // and type from its first use. A bare `?` is numbered by source position and
+        // does not depend on this order.
+        let visibility = AliasVisibility::of(self.catalog);
+        let outer_aliases = self.visible_aliases.len();
         let mut columns = Vec::new();
-        for item in &select.projection {
+        for (item_index, item) in select.projection.iter().enumerate() {
+            // A later item may name an earlier one where aliases are lateral.
+            if visibility.in_select_list {
+                self.show_aliases(&columns);
+            }
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     let name = expr_to_name(expr);
-                    columns.push(AnalyzedColumn::from_type_info(name, ti));
+                    let mut column = AnalyzedColumn::from_type_info(name, ti);
+                    column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, &scope).as_deref(),
+                    );
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
-                    columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti));
+                    let ti = self.analyze_projected_expr(expr, &scope);
+                    let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
+                    column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     for alias in aliases {
-                        columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti.clone()));
+                        let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
+                        column.quoted = alias.quote_style.is_some();
+                        columns.push(column);
                     }
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
                         for col in &source.columns {
-                            columns.push(AnalyzedColumn::from_type_info(
+                            let mut column = AnalyzedColumn::from_type_info(
                                 col.name.clone(),
                                 TypeInfo::from_scope_column(
                                     col.sql_type.clone(),
@@ -358,8 +740,13 @@ impl<'a> Analyzer<'a> {
                                     source.nullable_from_join,
                                     &source.table_name,
                                     col.untyped_literal,
-                                ),
-                            ));
+                                )
+                                .with_database_not_null(col.database_not_null),
+                            );
+                            column.quoted = col.quoted;
+                            column.origin.wildcard = Some((item_index, source.alias.clone()));
+                            label_column(&mut column, col.label.as_deref());
+                            columns.push(column);
                         }
                     }
                 }
@@ -373,7 +760,7 @@ impl<'a> Analyzer<'a> {
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
                             for col in &source.columns {
-                                columns.push(AnalyzedColumn::from_type_info(
+                                let mut column = AnalyzedColumn::from_type_info(
                                     col.name.clone(),
                                     TypeInfo::from_scope_column(
                                         col.sql_type.clone(),
@@ -383,8 +770,13 @@ impl<'a> Analyzer<'a> {
                                         source.nullable_from_join,
                                         &source.table_name,
                                         col.untyped_literal,
-                                    ),
-                                ));
+                                    )
+                                    .with_database_not_null(col.database_not_null),
+                                );
+                                column.quoted = col.quoted;
+                                column.origin.wildcard = Some((item_index, source.alias.clone()));
+                                label_column(&mut column, col.label.as_deref());
+                                columns.push(column);
                             }
                         }
                     }
@@ -392,15 +784,31 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // SQLite treats an `ON` predicate like the `WHERE` clause.
+        self.visible_aliases.truncate(outer_aliases);
+        if self.catalog.dialect() == SqlDialect::SQLite {
+            self.show_aliases(&columns);
+        }
+        self.collect_join_condition_params(&joins, &scope, 0);
+
         if let Some(ref selection) = select.selection {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_where {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(selection, &scope);
         }
 
         if let Some(ref having) = select.having {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_having {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(having, &scope);
         }
 
-        reject_unresolved_columns(&columns)?;
+        self.apply_type_overrides(&mut columns);
+        self.reject_unresolved_output(&columns)?;
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
         // join projection, not a user error: both columns are renamed
@@ -408,14 +816,18 @@ impl<'a> Analyzer<'a> {
         // `WHERE id = $1 OR id = $2` (#175). Unnamed columns are excluded --
         // a projection of bare literals yields several of them by design, and
         // a CTE alias list replaces them later when one exists.
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        disambiguate_columns(&mut columns);
+        for column in &mut columns {
+            column.shadows_input = scope.sources.iter().any(|source| {
+                source
+                    .columns
+                    .iter()
+                    .any(|input| names_match(self.catalog.dialect(), &input.name, &column.name))
+            });
+        }
+        self.visible_aliases.truncate(outer_aliases);
 
-        Ok(columns)
+        Ok((columns, scope))
     }
 
     pub(super) fn analyze_insert(
@@ -432,39 +844,126 @@ impl<'a> Analyzer<'a> {
             }
         };
 
+        let alias = insert.table_alias.as_ref().map(|alias| &alias.alias);
         let target_cols: Vec<String> = insert
             .columns
             .iter()
-            .map(|name| object_name_to_string(name).to_lowercase())
+            .filter_map(|name| name.0.last().and_then(|part| part.as_ident()))
+            .map(quoted_sql_name)
             .collect();
 
+        let on_conflict = match &insert.on {
+            Some(ast::OnInsert::OnConflict(on_conflict)) => Some(on_conflict),
+            _ => None,
+        };
+        let do_update = on_conflict.and_then(|oc| match &oc.action {
+            ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
+            _ => None,
+        });
+        let index_predicate = on_conflict.and_then(|oc| match &oc.conflict_target {
+            Some(ast::ConflictTarget::Columns { predicate, .. }) => predicate.as_ref(),
+            _ => None,
+        });
+        let scope = if do_update.is_some() || index_predicate.is_some() || insert.returning.is_some() {
+            Some(self.scope_with_alias(&table_name, alias)?)
+        } else {
+            None
+        };
+
+        // ~keep The first name of a placeholder wins: one written as is by the
+        // source, then by a conflict assignment, both before any expression
+        // that reads it.
+        if let Some(ref source) = insert.source {
+            self.name_inserted_params(&table_name, &target_cols, &source.body);
+        }
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
+            self.name_assigned_params(&do_update.assignments, scope, &table_name)?;
+        }
         if let Some(ref source) = insert.source {
             self.collect_insert_params(&table_name, &target_cols, &source.body)?;
+            self.collect_row_count_params(source);
         }
 
-        if let Some(ref on_conflict) = insert.on
-            && let ast::OnInsert::OnConflict(oc) = on_conflict
-            && let ast::OnConflictAction::DoUpdate(do_update) = &oc.action
-        {
-            let scope = self.build_scope_for_table(&table_name)?;
+        // The partial-index predicate sees the target table only, not `excluded`.
+        if let (Some(predicate), Some(scope)) = (index_predicate, &scope) {
+            self.check_index_predicate_references(predicate, scope)?;
+            // Also takes each `$N` in a position the predicate walk does not
+            // reach (`substring(x FROM $1::int)`) from its own cast.
+            self.analyze_projected_expr(predicate, scope);
+        }
+
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
-                let col_name = assignment_target_name(&assign.target);
-                if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+                for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
+                    if let Some(col_type) = self.get_column_type(target_table, &column) {
+                        self.report_invalid_column_literal(target_table, &column, value);
+                        let nullable = self.is_column_nullable(target_table, &column);
+                        self.collect_written_param(value, &col_type, &column, nullable);
+                        let sql_type = self.column_sql_type(target_table, &column);
+                        self.note_param_sql_type(value, sql_type.as_deref());
+                    }
                 }
             }
+            let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
+            self.reject_unknown_assignment_columns(&do_update.assignments, scope, Some(&excluded))?;
             if let Some(ref selection) = do_update.selection {
-                self.collect_params_from_where(selection, &scope);
+                // `excluded` is visible here by its name only.
+                let mut both = scope.clone();
+                both.sources.extend(excluded.sources.into_iter().map(|mut source| {
+                    source.table_name = EXCLUDED_ALIAS.to_string();
+                    source.qualified_only = true;
+                    source
+                }));
+                self.collect_params_from_where(selection, &both);
             }
         }
 
-        let columns = if let Some(ref returning) = insert.returning {
-            self.analyze_returning(&table_name, returning)?
-        } else {
-            Vec::new()
+        let columns = match (&insert.returning, &scope) {
+            (Some(returning), Some(scope)) => self.analyze_returning(scope, returning)?,
+            _ => Vec::new(),
         };
 
         Ok((columns, self.params.clone()))
+    }
+
+    // Name the placeholders `assignments` write as is after their columns,
+    // before any expression that reads them can name them.
+    fn name_assigned_params(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        table_name: &str,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            for (_, column, value) in assigned_values(assign, scope, table_name)? {
+                self.name_written_param(value, &column);
+            }
+        }
+        Ok(())
+    }
+
+    // Name the placeholders `source` inserts as is after their columns.
+    fn name_inserted_params(&mut self, table_name: &str, target_cols: &[String], source: &SetExpr) {
+        let effective_cols = self.insert_target_columns(table_name, target_cols);
+        let written: Vec<(&Expr, &str)> = match source {
+            SetExpr::Values(values) => values
+                .rows
+                .iter()
+                .flat_map(|row| row.iter().zip(&effective_cols))
+                .filter_map(|(expr, column)| Some((expr, column.as_ref()?.0.as_str())))
+                .collect(),
+            SetExpr::Select(select) => select
+                .projection
+                .iter()
+                .take_while(|item| !is_wildcard_item(item))
+                .zip(&effective_cols)
+                .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?.0.as_str())))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (expr, column) in written {
+            self.name_written_param(expr, column);
+        }
     }
 
     fn collect_insert_params(
@@ -475,47 +974,62 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), ScytheError> {
         match source {
             SetExpr::Values(values) => {
-                // Resolve the column each VALUES position binds to: the explicit
-                // column list, or — when omitted — every column of the table in
-                // catalog order (standard SQL positional binding for
-                // `INSERT INTO t VALUES (...)`). A position with no known column
-                // falls back to inferring the expression's own type, so
-                // placeholders are never dropped silently.
-                let effective_cols: Vec<Option<(String, String, bool)>> = if target_cols.is_empty() {
-                    match self.catalog.get_table(table_name) {
-                        Some(table) => table
-                            .columns
-                            .iter()
-                            .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
-                            .collect(),
-                        None => Vec::new(),
-                    }
-                } else {
-                    target_cols
-                        .iter()
-                        .map(|n| {
-                            Some((
-                                n.clone(),
-                                self.get_column_type(table_name, n)?,
-                                self.is_column_nullable(table_name, n),
-                            ))
-                        })
-                        .collect()
-                };
+                // A position with no known column falls back to inferring the
+                // expression's own type, so placeholders are never dropped silently.
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
 
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
-                            self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
+                            self.report_invalid_column_literal(table_name, col_name, expr);
+                            self.collect_written_param(expr, col_type, col_name, *nullable);
+                            let sql_type = self.column_sql_type(table_name, col_name);
+                            self.note_param_sql_type(expr, sql_type.as_deref());
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
-                            let name = target_cols.get(i).cloned().unwrap_or_else(|| expr_to_name(expr));
-                            self.collect_param_from_expr_with_type_nullable(expr, &ti.neutral_type, &name, ti.nullable);
+                            let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
+                            self.collect_named_param(expr, Some(&ti.neutral_type), name.as_deref(), ti.nullable);
                         }
                     }
                 }
             }
             SetExpr::Select(select) => {
+                // `INSERT INTO t (a, b) SELECT $1, $2` binds each projected
+                // expression to the target column in the same position, exactly
+                // like a VALUES row; nothing in the projection itself types a
+                // bare placeholder (#318). Only a projected expression that is
+                // a placeholder (or a cast of one) takes the column's name and
+                // type; a placeholder nested deeper (`substr(email, $1)`) is
+                // typed by its own context. A wildcard expands to an unknown
+                // number of columns, so only the positions before the first one
+                // can be matched.
+                //
+                // Bound before the rest of the SELECT is analyzed, so the target
+                // column is the primary name and type of the placeholder and a
+                // use elsewhere (`WHERE big = $1`, `WHERE big = $1::bigint`)
+                // cannot rename or retype it. Only an explicit cast on a
+                // projected placeholder (`$1::bigint`) wins over the target
+                // type, so those casts bind first.
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
+                let targets: Vec<(&Expr, &(String, String, bool))> = select
+                    .projection
+                    .iter()
+                    .take_while(|item| !is_wildcard_item(item))
+                    .zip(&effective_cols)
+                    .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?)))
+                    .filter(|(expr, _)| is_placeholder_or_cast(expr))
+                    .collect();
+                for (expr, _) in targets
+                    .iter()
+                    .filter(|(expr, _)| matches!(strip_nesting(expr), Expr::Cast { .. }))
+                {
+                    self.collect_named_param(expr, None, None, false);
+                }
+                for (expr, (col_name, col_type, nullable)) in targets {
+                    self.collect_written_param(expr, col_type, col_name, *nullable);
+                    let sql_type = self.column_sql_type(table_name, col_name);
+                    self.note_param_sql_type(expr, sql_type.as_deref());
+                }
                 let _ = self.analyze_select(select)?;
             }
             SetExpr::Query(query) => {
@@ -524,6 +1038,43 @@ impl<'a> Analyzer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Record the error for an untyped quoted literal stored into `column` of
+    /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
+    /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
+    fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
+        let Some(sql_type) = self.column_sql_type(table_name, column) else {
+            return;
+        };
+        self.report_invalid_literal_for_type(value, &sql_type);
+    }
+
+    /// The `(name, type, nullable)` of the column each insert position binds
+    /// to: the explicit column list, or -- when omitted -- every column of the
+    /// table in catalog order (standard SQL positional binding for
+    /// `INSERT INTO t VALUES (...)`). A position with no known column is `None`.
+    fn insert_target_columns(&self, table_name: &str, target_cols: &[String]) -> Vec<Option<(String, String, bool)>> {
+        if target_cols.is_empty() {
+            return match self.catalog.get_table(table_name) {
+                Some(table) => table
+                    .columns
+                    .iter()
+                    .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
+        target_cols
+            .iter()
+            .map(|n| {
+                Some((
+                    n.clone(),
+                    self.get_column_type(table_name, n)?,
+                    self.is_column_nullable(table_name, n),
+                ))
+            })
+            .collect()
     }
 
     pub(super) fn analyze_update(
@@ -536,28 +1087,53 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
         let table_name = table_factor_name(&table.relation);
 
-        let mut scope = self.build_scope_for_table(&table_name)?;
-        if let Some(from_kind) = from {
-            let tables = match from_kind {
-                ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables) => tables,
-            };
-            let from_scope = self.build_scope_from_from(tables)?;
-            scope.sources.extend(from_scope.sources);
+        let target_scope = self.build_scope_for_target_with_joins(table)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
+        let target_sources = scope.sources.len();
+        let mut joins = Vec::new();
+        if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
+            let from_scope = self.build_from_scope(tables)?;
+            // SQL Server reads a target that `FROM` lists again as that instance,
+            // so its bare column names are not ambiguous.
+            if self.catalog.dialect() == SqlDialect::MsSql
+                && let Some(target) = scope.sources.first_mut()
+                && from_scope
+                    .scope
+                    .sources
+                    .iter()
+                    .any(|source| source.table_name.eq_ignore_ascii_case(&target.table_name))
+            {
+                target.qualified_only = true;
+            }
+            scope.sources.extend(from_scope.scope.sources);
+            joins = from_scope.joins;
         }
 
+        // Placeholders bind in source order: the target's joins, then SET, then WHERE.
+        self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.name_assigned_params(assignments, &scope, &table_name)?;
         for assign in assignments {
-            let col_name = assignment_target_name(&assign.target);
-            if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+            for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
+                if let Some(col_type) = self.get_column_type(target_table, &column) {
+                    self.report_invalid_column_literal(target_table, &column, value);
+                    let nullable = self.is_column_nullable(target_table, &column);
+                    self.collect_written_param(value, &col_type, &column, nullable);
+                    let sql_type = self.column_sql_type(target_table, &column);
+                    self.note_param_sql_type(value, sql_type.as_deref());
+                }
             }
         }
+        self.reject_unknown_assignment_columns(assignments, &scope, None)?;
+
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
         if let Some(sel) = selection {
             self.collect_params_from_where(sel, &scope);
         }
 
         let columns = if let Some(returning) = returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -565,34 +1141,104 @@ impl<'a> Analyzer<'a> {
         Ok((columns, self.params.clone()))
     }
 
+    /// Reject an assignment whose value is a column reference that does not
+    /// resolve (`SET name = u.nope`). Only plain column references are
+    /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
+    /// and on PostgreSQL a bare name that is no column but names a relation
+    /// (`SET payload = s FROM users s`, or `excluded` itself) is that
+    /// relation's whole-row value.
+    fn reject_unknown_assignment_columns(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        excluded: Option<&Scope>,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            let value_scope = match &assign.value {
+                Expr::Identifier(ident)
+                    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") =>
+                {
+                    continue;
+                }
+                Expr::Identifier(ident)
+                    if excluded.is_some()
+                        && self.catalog.dialect() == SqlDialect::PostgreSQL
+                        && ident.quote_style.is_none()
+                        && ident.value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
+                {
+                    continue;
+                }
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
+                {
+                    excluded.unwrap_or(scope)
+                }
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
+                _ => continue,
+            };
+            self.reject_unresolved_column(&assign.value, value_scope)?;
+        }
+        Ok(())
+    }
+
+    /// Reject a subquery, which no database accepts in an index predicate, and
+    /// a column reference that does not resolve. Binding parameters does not
+    /// surface the latter: `nope IS NOT NULL` is a `bool` whatever `nope` is.
+    fn check_index_predicate_references(&mut self, predicate: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let mut columns = ColumnReferences::default();
+        if predicate.visit(&mut columns).is_break() {
+            return Err(ScytheError::syntax(
+                "an ON CONFLICT index predicate cannot contain a subquery",
+            ));
+        }
+        let non_columns = self.non_columns.clone();
+        columns
+            .found
+            .iter()
+            .filter(|column| !matches!(column, Expr::Identifier(ident) if non_columns.contains(&ident.span)))
+            .try_for_each(|column| self.reject_unresolved_column(column, scope))
+    }
+
+    fn reject_unresolved_column(&mut self, column: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let column_type = self.infer_expr_type(column, scope);
+        let Some(error) = column_resolution_error(&column_type.neutral_type) else {
+            return Ok(());
+        };
+        // A column wins over a relation name, so the whole-row reading
+        // applies only to a name that is no column at all.
+        let whole_row = error.code == ErrorCode::UnknownColumn
+            && self.catalog.dialect() == SqlDialect::PostgreSQL
+            && names_whole_row_source(column, scope);
+        if whole_row { Ok(()) } else { Err(error) }
+    }
+
     pub(super) fn analyze_delete(
         &mut self,
         delete: &ast::Delete,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
-        let table_name = match &delete.from {
-            ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => {
-                if let Some(twj) = tables.first() {
-                    table_factor_name(&twj.relation)
-                } else {
-                    String::new()
-                }
-            }
+        let (ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables)) = &delete.from;
+        let Some(target) = tables.first() else {
+            return Err(ScytheError::syntax("DELETE requires a target table"));
         };
-
-        let scope = self.build_scope_for_table(&table_name)?;
-
-        let mut full_scope = scope;
+        let target_scope = self.build_scope_for_target_with_joins(target)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
+        let target_sources = scope.sources.len();
+        let mut joins = Vec::new();
         if let Some(ref using) = delete.using {
-            let using_scope = self.build_scope_from_from(using)?;
-            full_scope.sources.extend(using_scope.sources);
+            let using_scope = self.build_from_scope(using)?;
+            scope.sources.extend(using_scope.scope.sources);
+            joins = using_scope.joins;
         }
+        self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
         if let Some(ref selection) = delete.selection {
-            self.collect_params_from_where(selection, &full_scope);
+            self.collect_params_from_where(selection, &scope);
         }
 
         let columns = if let Some(ref returning) = delete.returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -602,41 +1248,47 @@ impl<'a> Analyzer<'a> {
 
     pub(super) fn analyze_returning(
         &mut self,
-        table_name: &str,
+        scope: &Scope,
         returning: &[SelectItem],
     ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
-        let scope = self.build_scope_for_table(table_name)?;
         let mut columns = Vec::new();
 
-        for item in returning {
+        for (item_index, item) in returning.iter().enumerate() {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     let name = expr_to_name(expr);
-                    columns.push(AnalyzedColumn::from_type_info(name, ti));
+                    let mut column = AnalyzedColumn::from_type_info(name, ti);
+                    column.quoted = expr_is_quoted(expr);
+                    label_column(
+                        &mut column,
+                        reference_label(self.catalog.dialect(), expr, scope).as_deref(),
+                    );
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    let ti = self.infer_expr_type(expr, &scope);
-                    columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti));
+                    let ti = self.infer_expr_type(expr, scope);
+                    let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
+                    column.quoted = alias.quote_style.is_some();
+                    label_column(&mut column, alias_label(self.catalog.dialect(), alias));
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     for alias in aliases {
-                        columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti.clone()));
+                        let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
+                        column.quoted = alias.quote_style.is_some();
+                        columns.push(column);
                     }
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
-                        for col in &source.columns {
-                            columns.push(AnalyzedColumn {
-                                name: col.name.clone(),
-                                sql_type: col.sql_type.clone(),
-                                neutral_type: col.neutral_type.clone(),
-                                nullable: col.base_nullable,
-                                source_relation: Some(source.table_name.clone()),
-                                ..Default::default()
-                            });
-                        }
+                        columns.extend(
+                            source
+                                .columns
+                                .iter()
+                                .map(|col| returning_wildcard_column(source, col, item_index)),
+                        );
                     }
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -648,16 +1300,12 @@ impl<'a> Analyzer<'a> {
                     };
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
-                            for col in &source.columns {
-                                columns.push(AnalyzedColumn {
-                                    name: col.name.clone(),
-                                    sql_type: col.sql_type.clone(),
-                                    neutral_type: col.neutral_type.clone(),
-                                    nullable: col.base_nullable,
-                                    source_relation: Some(source.table_name.clone()),
-                                    ..Default::default()
-                                });
-                            }
+                            columns.extend(
+                                source
+                                    .columns
+                                    .iter()
+                                    .map(|col| returning_wildcard_column(source, col, item_index)),
+                            );
                         }
                     }
                 }
@@ -670,41 +1318,98 @@ impl<'a> Analyzer<'a> {
         // projection does. Running only one of the two paths through these is
         // how RETURNING came to report `INTERNAL_ERROR` for a misspelled
         // column (#173).
-        reject_unresolved_columns(&columns)?;
-        disambiguate_duplicate_names(
-            columns
-                .iter_mut()
-                .filter(|col| col.name != UNNAMED_COLUMN)
-                .map(|col| &mut col.name),
-        );
+        self.apply_type_overrides(&mut columns);
+        self.reject_unresolved_output(&columns)?;
+        disambiguate_columns(&mut columns);
 
         Ok(columns)
     }
+}
+
+/// The `(table, column, value)` triples an assignment writes. A tuple target
+/// (`SET (a, b) = ($1, $2)`) pairs each column with its own value; one whose
+/// value is not a tuple of the same length (`SET (a, b) = (SELECT ...)`) has no
+/// per-column value to type.
+fn assigned_values<'a>(
+    assign: &'a ast::Assignment,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<Vec<(&'a str, String, &'a Expr)>, ScytheError> {
+    let (names, values): (Vec<&ObjectName>, Vec<&Expr>) = match (&assign.target, &assign.value) {
+        (ast::AssignmentTarget::ColumnName(name), value) => (vec![name], vec![value]),
+        (ast::AssignmentTarget::Tuple(names), Expr::Tuple(values)) => (names.iter().collect(), values.iter().collect()),
+        (ast::AssignmentTarget::Tuple(names), value) => (names.iter().collect(), vec![value]),
+    };
+    if names.len() != values.len() {
+        return Ok(Vec::new());
+    }
+    names
+        .into_iter()
+        .zip(values)
+        .map(|(name, value)| {
+            let (table, column) = assigned_column(name, scope, target_table)?;
+            Ok((table, column, value))
+        })
+        .collect()
+}
+
+/// The table and column an assignment target writes. A qualified target
+/// (`SET p.title = ...`, as MySQL's multi-table `UPDATE` allows) names a source
+/// of `scope` by its alias or table name, like a column reference does
+/// (`resolve_column_in_scope`); a qualifier that names none is an unknown
+/// column. An unqualified target writes `target_table`. When the scope has no
+/// source at all the target table is not in the catalog, which is no error
+/// elsewhere in a DML statement, so the target keeps `target_table`.
+fn assigned_column<'a>(
+    name: &ObjectName,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<(&'a str, String), ScytheError> {
+    let identifiers: Vec<&ast::Ident> = name.0.iter().filter_map(|part| part.as_ident()).collect();
+    let Some((column, qualifier)) = identifiers.split_last() else {
+        return Err(ScytheError::syntax("an assignment target must name a column"));
+    };
+    let column = quoted_sql_name(column);
+    if qualifier.is_empty() || scope.sources.is_empty() {
+        return Ok((target_table, column));
+    }
+    let qualifier: Vec<String> = qualifier.iter().map(|part| part.value.to_lowercase()).collect();
+    match scope
+        .sources
+        .iter()
+        .find(|source| source_has_qualifier(source, &qualifier))
+    {
+        Some(source) => Ok((source.table_name.as_str(), column)),
+        None => Err(ScytheError::unknown_column(&column)),
+    }
+}
+
+/// Whether `qualifier` (the lowercased parts before a column) names `source`:
+/// its alias, or its table name with or without the schema (`posts` and
+/// `db.posts` both name `db.posts`).
+fn source_has_qualifier(source: &ScopeSource, qualifier: &[String]) -> bool {
+    if source.alias == qualifier.join(".") {
+        return true;
+    }
+    let table: Vec<&str> = source.table_name.split('.').collect();
+    let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
+    table.ends_with(&qualifier) || qualifier.ends_with(&table)
 }
 
 #[cfg(test)]
 mod union_sql_type_tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
+    use std::rc::Rc;
 
     fn make_catalog(ddl: &[&str]) -> Catalog {
         Catalog::from_ddl(ddl).unwrap()
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn parse_query(sql: &str) -> ast::Query {
@@ -774,5 +1479,111 @@ mod union_sql_type_tests {
             "mismatched sql_types across a UNION must fall back to the neutral type; got sql_type = {:?}",
             notes.sql_type
         );
+    }
+}
+
+#[cfg(test)]
+mod assignment_target_tests {
+    use super::*;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn source(alias: &str, table_name: &str) -> ScopeSource {
+        ScopeSource::new(alias, table_name, Vec::new(), false)
+    }
+
+    fn assignment(target: &str, value: &str) -> ast::Assignment {
+        let sql = format!("UPDATE t SET {target} = {value}");
+        let Statement::Update(update) = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap().remove(0) else {
+            unreachable!("{sql} is an UPDATE");
+        };
+        update.assignments.into_iter().next().unwrap()
+    }
+
+    fn resolve(target: &str, sources: Vec<ScopeSource>) -> Result<(String, String), ScytheError> {
+        let scope = Scope { sources };
+        let assign = assignment(target, "1");
+        let triples = assigned_values(&assign, &scope, "fallback")?;
+        assert_eq!(triples.len(), 1, "{target}");
+        Ok((triples[0].0.to_string(), triples[0].1.clone()))
+    }
+
+    #[test]
+    fn should_resolve_an_assignment_target_to_its_table_and_column() {
+        let cases = [
+            ("\"P\".title", vec![source("p", "posts")], ("posts", "title")),
+            ("P.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("posts", "posts")], ("posts", "title")),
+            (
+                "db.posts.title",
+                vec![source("posts", "db.posts")],
+                ("db.posts", "title"),
+            ),
+            ("posts.title", vec![source("p", "db.posts")], ("db.posts", "title")),
+            ("db.posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("p.\"createdAt\"", vec![source("p", "posts")], ("posts", "createdAt")),
+            ("p.createdAt", vec![source("p", "posts")], ("posts", "createdat")),
+            ("\"createdAt\"", vec![source("p", "posts")], ("fallback", "createdAt")),
+            ("title", vec![source("p", "posts")], ("fallback", "title")),
+            (
+                "u.name",
+                vec![source("u", "users"), source("p", "posts")],
+                ("users", "name"),
+            ),
+            (
+                "p.title",
+                vec![source("u", "users"), source("p", "posts")],
+                ("posts", "title"),
+            ),
+            ("p.title", Vec::new(), ("fallback", "title")),
+        ];
+        for (target, sources, (table, column)) in cases {
+            let resolved = resolve(target, sources).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(resolved, (table.to_string(), column.to_string()), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_reject_an_assignment_qualifier_that_names_no_source() {
+        let cases = [
+            ("zz.name", vec![source("u", "users")]),
+            ("other.posts.title", vec![source("p", "db.posts")]),
+            ("db.users.name", vec![source("u", "app.users")]),
+        ];
+        for (target, sources) in cases {
+            let error = resolve(target, sources).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnknownColumn, "{target}");
+            let column = target.rsplit('.').next().unwrap();
+            assert_eq!(error.message, format!("column \"{column}\" does not exist"), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_pair_each_tuple_target_with_its_own_value() {
+        let scope = Scope {
+            sources: vec![source("u", "users")],
+        };
+        let assign = assignment("(name, \"Email\")", "($1, $2 + 1)");
+        let pairs: Vec<(String, String)> = assigned_values(&assign, &scope, "users")
+            .unwrap()
+            .into_iter()
+            .map(|(table, column, value)| (format!("{table}.{column}"), value.to_string()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("users.name".to_string(), "$1".to_string()),
+                ("users.Email".to_string(), "$2 + 1".to_string())
+            ]
+        );
+
+        for (target, value) in [("(a, b)", "(SELECT 1, 2)"), ("(a, b)", "($1)")] {
+            let assign = assignment(target, value);
+            assert!(
+                assigned_values(&assign, &scope, "users").unwrap().is_empty(),
+                "{target} = {value}"
+            );
+        }
     }
 }

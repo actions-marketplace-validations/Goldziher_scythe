@@ -1,18 +1,13 @@
 [project]
 name = "scythe-sql"
 version = "0.0.0"
-description = "SQL compilation and code generation CLI -- PyPI wrapper that downloads the prebuilt scythe binary"
+description = "SQL compilation and code generation CLI -- prebuilt binaries for every supported platform"
 readme = "README.md"
 license = "MIT"
-# 3.10, not 3.9. Three reasons, any one of which is sufficient: 3.9 reached
-# end of life in October 2025; this repo's own Python convention is 3.10+; and
-# the floor was making Dependabot fail permanently with
-# `dependency_file_not_resolvable`, because the dev group asks for
-# `pytest>=8.0.0` while pytest 9 requires >=3.10 -- an unsatisfiable pair.
-# Nothing is lost by raising it: this package is a wrapper that downloads a
-# prebuilt binary and shells out to it, so it has no Python-version-sensitive
-# code of its own.
-requires-python = ">=3.10"
+# 3.11: Python 3.10 reached end of life in October 2026. Nothing is lost by
+# raising it: this package resolves and execs a prebuilt binary, so it has no
+# Python-version-sensitive code of its own.
+requires-python = ">=3.11"
 authors = [{ name = "Na'aman Hirschfeld" }]
 keywords = ["sql", "codegen", "cli", "database", "sqlc"]
 classifiers = [
@@ -26,6 +21,10 @@ classifiers = [
   "Topic :: Software Development :: Code Generators",
 ]
 
+# Set per wheel by hatch_build.py: the platform wheels carry the binary and need
+# nothing; the py3-none-any fallback wheel downloads it and needs certifi.
+dynamic = ["dependencies"]
+
 [project.urls]
 Homepage = "https://goldziher.github.io/scythe"
 Repository = "https://github.com/Goldziher/scythe"
@@ -35,14 +34,22 @@ Issues = "https://github.com/Goldziher/scythe/issues"
 scythe = "scythe_sql.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata.hooks.custom]
+path = "hatch_build.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/scythe_sql"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+# No sdist: each wheel is either a prebuilt platform binary or the download
+# fallback, and a source build could reproduce neither.
 [tool.hatch.build.targets.sdist]
-include = ["src", "README.md"]
+exclude = ["*"]
 
 [dependency-groups]
-dev = ["pytest>=8.0.0"]
+dev = ["pytest>=9.2.0"]

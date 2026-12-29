@@ -7,6 +7,212 @@ Scythe follows [Keep a Changelog](https://keepachangelog.com/) and [Semantic Ver
 
 For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scythe/blob/main/CHANGELOG.md) in the repository root.
 
+## [Unreleased]
+
+## [0.23.0] - 2026-12-25
+
+### Breaking changes
+
+- `AnalyzedParam` has a new `sql_type` field, `AnalyzedColumn` new `origin`, `inferred_not_null` and `shadows_input` fields, and `overrides::find_override` returns `Option<Cow<str>>`.
+- Some input that generated before now fails, such as a missing column inside an expression or a selected internal catalog type the backend cannot decode.
+- `generate --strict` fails on an unknown `[lint.rules]` id, SC-SEC11 reports more statements and `scythe migrate` on MySQL and MariaDB refuses an open empty transaction.
+- Generated types, parameter names, signatures and SQL change. Regenerate after upgrading.
+- `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+- No Intel macOS binary is published any more (release archive, npm package, wheel, Homebrew, GitHub Action). Use `cargo install scythe-cli` there.
+
+### Added
+
+- `scythe plan` compares a live PostgreSQL database with its schema files and saves a versioned JSON plan; `scythe apply` runs it behind gates for destructive, locking and security-relevant steps. `[plan]` in `scythe.toml` and `--ignore-object` scope the comparison.
+- PostgreSQL system relations and functions resolve without schema stubs, and `oid` and `reg*` types map to `int64`.
+
+### Fixed
+
+- MySQL and MariaDB: unsigned and integer arithmetic, aggregates and choices are typed as the server returns them, and several backends change generated field types for `UNSIGNED` columns. `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate.
+- A column that does not exist is reported wherever it is written, not only as a bare column.
+- PostgreSQL composite and `citext` parameters are cast so that drivers compare and insert them correctly.
+- `rust-sqlx` query functions compile for column shapes that failed before.
+- A parameter in the `ON CONFLICT (columns) WHERE ...` predicate is now part of the generated signature; an unknown column or a subquery there is an error.
+- SC-SEC11 now reports `RESET SESSION AUTHORIZATION`.
+- A placeholder on the left of `LIKE` or `ILIKE` in a predicate is bound instead of reported as unbound.
+
+## [0.22.2] - 2026-12-18
+
+### Added
+
+- `-- @allow RULE_ID reason` suppresses a rule's findings on one query; a missing reason or unknown rule id is an error, an unused `@allow` a warning.
+- `scythe generate --check` writes nothing and exits 2 when any generated file differs from what generation would write.
+
+## [0.22.1] - 2026-12-17
+
+### Added
+
+- `scythe migrate baseline --from <tool> --if-exists` exits 0 and records nothing when the other tool's history table does not exist.
+- PostgreSQL connections read `$PGCONNECT_TIMEOUT` when the connection string sets no `connect_timeout`.
+
+### Changed
+
+- The TypeScript backends emit array parameters as `ReadonlyArray<T>`.
+
+### Fixed
+
+- PostgreSQL advisory lock functions are typed, and a `void` result no longer fails with `INTERNAL_ERROR`.
+- A PostgreSQL `WITH ... INSERT/UPDATE/DELETE` is analyzed like the statement without the CTE, so its placeholders are bound and its `RETURNING` columns are reported.
+- The SC-SEC08 cartesian-join audit rule no longer reports a join whose one side provably yields at most one row.
+
+## [0.22.0] - 2026-12-16
+
+### Added
+
+- `scythe migrate apply | status | baseline | verify` runs migration files on
+  PostgreSQL, MySQL/MariaDB and SQLite, with checksums, an advisory lock and
+  `apply --audit`; `baseline --from node-pg-migrate` adopts a database another
+  tool migrated, and `status --check` exits 3 when anything is pending.
+- PostgreSQL connections support TLS (`sslmode`, `sslrootcert`) and read the
+  libpq `PG*` environment variables when no URL is given.
+- `scythe snapshot` writes a live PostgreSQL schema as deterministic DDL.
+- `scythe audit` follows each migration file's transaction and lock state:
+  new rules for lock timeouts, concurrent index builds, table rewrites, enum
+  values and constraint validation, and `--explain-locks` lists each
+  statement's lock.
+- `scythe inspect` gains index-health, row-level-security, `plpgsql_check` and
+  materialized-view checks.
+- Annotations: `@row`, `@fragment` / `@include`, `@variants`, `@nullable`,
+  `@nullable_elements`, `@json`, `@type $N`, and `@optional` on JSON access
+  chains.
+- TypeScript: `output_layout = "per_file"`, `zod_parse`, and
+  `json_types_import` for typed JSON columns.
+- `schema_external` for type-only schema files, `[check] ignore_objects`,
+  `migration_format`, `generate --strict` and `--format github|junit|gitlab|gcc`.
+
+### Changed
+
+- Parameter types and nullability are inferred in more places, and an
+  uninferable parameter fails with `UNRESOLVED_TYPE`.
+- `@optional` placement is checked against an allowlist of positions; see the
+  repository CHANGELOG for this and the other breaking changes.
+
+## [0.21.0] - 2026-12-01
+
+### Added
+
+- `typescript-pg` `bigint` option (`string`, `number`, `bigint`) for `int8`
+  values, and a `batch_transaction` option (`savepoint`, `begin`, `none`).
+- `-- @type <column> = <neutral_type>` overrides an output column's type.
+- PostgreSQL full-text search, jsonpath and set/array builtins resolve,
+  including `generate_series` in a select list.
+- npm platform packages and PyPI platform wheels ship the full release
+  archive (binary, parser helpers, manifest) with no download step.
+- A live `typescript-pg-regressions` integration harness.
+
+### Changed
+
+- Minimum supported versions: Node.js 22, PHP 8.3, Elixir 1.17, Go 1.27,
+  Java 25; Python 3.11.
+- `typescript-pg` matches node-postgres at runtime: `int64` is `string`,
+  `date` is `Date`, `JSON`/`JSONB` is `unknown`; query handles accept any
+  `Pick<PoolClient, "query">` (so a `Pool` works).
+- Quoted SQL identifiers keep their literal casing in generated fields.
+- `generate:scaffolding` preserves existing package-manager manifests.
+
+### Fixed
+
+- `ALL($1::text[])` parameters, `unnest(...)` columns, `@optional`
+  placeholder casts, JSON parameter binding, and `:one`/`:opt` documentation.
+- Removed a redundant `str()` in the Snowflake row adapter and redundant
+  Cargo manifest metadata that newer toolchains warn on.
+
+## [0.20.2] - 2026-10-31
+
+### Changed
+
+- `duckdb` and `libduckdb-sys` move to the `1.20000` caret range; the
+  DuckDB 1.2 binary sizes are re-baselined.
+- The `python-snowflake` backend reads rows by projected column name through
+  `DictCursor`, type-checking against connector 4.x and 5.x.
+
+## [0.20.1] - 2026-10-27
+
+### Fixed
+
+- Releases publish archives, checksums and a GitHub release again. GoReleaser
+  cleaned `dist` and then rejected its own distribution directory after the
+  parser-helper before-hook wrote into it ("dist is not empty"), so v0.20.0
+  reached crates.io with no installable release (issues #271 and #277).
+
+### Changed
+
+- The release pipeline no longer uses GoReleaser. Each of the five archives is
+  built natively on its own runner (Linux in a manylinux_2_28 container, macOS
+  on the native Intel and arm64 runners, Windows on MSVC) and uploaded to a
+  draft release that is promoted only once every archive and the checksums file
+  are present.
+- The Windows target is `x86_64-pc-windows-msvc` instead of the mingw
+  cross-build `x86_64-pc-windows-gnu`. The setup action, the npm and PyPI
+  wrappers and the binstall metadata resolve the same platform as before.
+- Workspace dependencies upgraded, including `rusqlite` 0.41, `sqruff-lib` 0.43,
+  `minijinja` 3 and the Arrow 60 stack. The integration test generator moved to
+  minijinja 3's `value::Serde` context wrapper.
+- `duckdb` stays on 1.10506.1 for this release. DuckDB 1.2 links its static
+  extension autoregister archive in a form the cross-compiler the old pipeline
+  used rejects; building natively removes that blocker, but the binary-size
+  ratchet has not been re-measured for it, so the upgrade lands separately.
+
+### Added
+
+- Publish CI verifies the published Linux archive: its checksum, the bundled
+  `scythe-pg15-parser`/`scythe-pg18-parser` helpers against
+  `pg-parser-manifest.json`, and the cluster-scope gate run from the extracted
+  archive for both grammar versions.
+- Publish CI fails unless crates.io, the GitHub release (including its "latest"
+  marker), npm and PyPI all carry the release, and publishes to crates.io only
+  after the archives are verified, so the channels cannot drift apart the way
+  they did for v0.20.0 and v0.18.2.
+
+### Security
+
+- Updated `rustls` to 0.23.46, `rustls-webpki` to 0.103.16, `tokio` to 1.54.1,
+  `ctutils` to 0.4.6 and `webpki-roots` to 1.0.11 to resolve RUSTSEC-2026-0346,
+  -0347, -0348, -0349, -0381, -0382, -0385 and -0386.
+
+## [0.20.0] - 2026-10-06
+
+### Added
+
+- `scythe audit --cluster-scope` gates PostgreSQL planned-schema inputs with a
+  real, version-pinned grammar (`--pg-version 15|18`, default 18) instead of a
+  hand-written scanner. It refuses, by default, every statement not proven
+  database-local: role and membership, database, tablespace, subscription,
+  parameter-privilege, `ALTER SYSTEM`, and shared-ownership writes.
+- Routine bodies (`DO`, `FUNCTION`, `PROCEDURE`) are inspected recursively,
+  including statically recoverable `EXECUTE`/`format(...)`; unresolved dynamic
+  SQL is refused rather than assumed local. Findings carry stable codes
+  (`SC-CLUSTER01`–`SC-CLUSTER04`) and can never be suppressed by `--severity` or
+  `--exit-zero`.
+- The pinned PostgreSQL parser helpers (`scythe-pg15-parser`,
+  `scythe-pg18-parser`), their provenance manifest, and third-party license
+  notices ship beside the `scythe` binary in the Linux and macOS release
+  archives. The PG18 helper is built from a pinned libpg_query 18.1.0 patch that
+  fixes three upstream PL/pgSQL JSON regressions (pganalyze/libpg_query#337).
+
+### Changed
+
+- Workspace versions and generated provenance headers move to 0.20.0.
+
+## [0.19.0] - 2026-10-04
+
+### Changed
+
+- Upgraded workspace dependencies and integration fixtures across the supported language backends,
+  including Snowflake, Exposed, and the TypeScript, .NET, Elixir, Ruby, and JVM drivers.
+- Updated release toolchain setup and expanded release-canary coverage for wrapper dispatch.
+
+### Fixed
+
+- Audit treats SQL parse gaps as operational failures even when a rule is disabled, filtered, or
+  invoked with `--exit-zero`.
+- Native Cargo is used for macOS release targets, and generated Kotlin Exposed fixture output and
+  import assertions are synchronized with the upgraded driver.
+
 ## [0.18.2] - 2026-09-23
 
 ### Fixed

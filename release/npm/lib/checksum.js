@@ -3,7 +3,7 @@
 const crypto = require("node:crypto");
 
 /**
- * Parses a goreleaser `scythe_<version>_checksums.txt` file into a map of
+ * Parses a release `scythe_<version>_checksums.txt` file into a map of
  * `filename -> lowercase hex sha256`.
  *
  * Format: `<hex-digest>  <filename>` (two spaces), one per line.
@@ -16,7 +16,7 @@ function parseChecksums(contents) {
   for (const line of contents.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+\*?(\S+)$/);
+    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+\*?(\S+)$/u);
     if (!match) continue;
     const [, hash, filename] = match;
     map.set(filename, hash.toLowerCase());

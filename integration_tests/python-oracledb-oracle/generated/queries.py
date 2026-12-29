@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-oracledb engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-oracledb engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 from dataclasses import dataclass
@@ -256,7 +256,7 @@ async def create_user(conn: oracledb.AsyncConnection, *, name: str, email: str |
         )
 
 
-async def update_user_email(conn: oracledb.AsyncConnection, *, email: str, id: int) -> None:
+async def update_user_email(conn: oracledb.AsyncConnection, *, email: str | None, id: int) -> None:
     """Execute UpdateUserEmail query."""
     async with conn.cursor() as cur:
         await cur.execute("""UPDATE users SET email = :1 WHERE id = :2""", [email, id])

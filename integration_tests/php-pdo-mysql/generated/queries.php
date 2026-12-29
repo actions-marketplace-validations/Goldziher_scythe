@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.18.2 backend=php-pdo engine=mysql schema=sch2:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=php-pdo engine=mysql schema=sch3:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -263,11 +263,11 @@ final class Queries {
 
     /**
      * @param \PDO $pdo
-     * @param string $email
+     * @param ?string $email
      * @param int $id
      * @return void
      */
-    public static function updateUserEmail(\PDO $pdo, string $email, int $id): void {
+    public static function updateUserEmail(\PDO $pdo, ?string $email, int $id): void {
         $stmt = $pdo->prepare('UPDATE users SET email = :p1 WHERE id = :p2');
         $stmt->execute(["p1" => $email, "p2" => $id]);
     }

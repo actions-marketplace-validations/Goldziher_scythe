@@ -4,7 +4,9 @@ pub mod backends;
 pub mod overrides;
 pub mod provenance;
 pub mod resolve;
+mod result_names;
 pub mod sql_literal;
+mod system_types;
 pub mod validation;
 
 pub use backend_trait::{
@@ -72,9 +74,40 @@ pub struct GeneratedCode {
     /// [`degrade_unsupported_nested_structs`]'s doc comment for exactly what
     /// each field means.
     pub degraded_nested_structs: Vec<NestedStructDegradation>,
+    /// Backend support declarations this query needs (a runtime helper function, for
+    /// example), from [`CodegenBackend::generate_support_defs`].
+    ///
+    /// Deduplicated by [`NestedStructDef::name`] across the queries written into one
+    /// file, exactly like `nested_struct_defs`, so every query that needs the same helper
+    /// can carry it and the file still declares it once.
+    pub support_defs: Vec<NestedStructDef>,
+    /// The composite declarations `model_struct` ends with, one per type, named
+    /// by its SQL name. A file writer declares each once across its queries and
+    /// takes the rest of `model_struct` from [`Self::table_model`].
+    pub composite_defs: Vec<NestedStructDef>,
 }
 
 impl GeneratedCode {
+    /// `model_struct` without the composite declarations in `composite_defs`:
+    /// the `SELECT *` model of a table, if the query has one.
+    #[must_use]
+    pub fn table_model(&self) -> Option<&str> {
+        let model = self.model_struct.as_deref()?;
+        if self.composite_defs.is_empty() {
+            return Some(model);
+        }
+        let composites = join_defs(&self.composite_defs);
+        if model == composites {
+            return None;
+        }
+        Some(
+            model
+                .strip_suffix(composites.as_str())
+                .and_then(|rest| rest.strip_suffix("\n\n"))
+                .unwrap_or(model),
+        )
+    }
+
     /// Build a `GeneratedCode` from [`Default`], assigning fields inside
     /// `init`.
     ///
@@ -189,9 +222,176 @@ pub fn model_struct_name(table_name: &str, naming: &NamingConfig) -> String {
     apply_case(&singularize(&sanitized), &naming.struct_case).into_owned()
 }
 
-/// Determine the struct name for a query (model struct or row struct).
+/// The row type a query shares with other queries through `-- @row <TypeName>`, when the
+/// backend supports named row types.
+///
+/// Only the TypeScript backends honour `@row` today (`manifest.backend.language ==
+/// "typescript"`). For every other backend the annotation is ignored and the query keeps its
+/// own per-query row type, so a project generating several languages from one query file
+/// still generates all of them.
+///
+/// The name is used verbatim: it was spelled out by the user, so no case conversion or row
+/// suffix is applied, unlike a name derived from `@name`.
+pub fn named_row_type(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> Option<String> {
+    if !honours_named_rows(manifest) {
+        return None;
+    }
+    analyzed.row_name.clone()
+}
+
+/// Whether a backend with `manifest` generates the row type a query names with `-- @row`.
+pub fn honours_named_rows(manifest: &BackendManifest) -> bool {
+    manifest.backend.language == "typescript"
+}
+
+// Names TypeScript reserves for its predefined types: `interface string {}` is a compile error
+// (TS2427) although `string` is no reserved word.
+const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
+    "any",
+    "bigint",
+    "boolean",
+    "never",
+    "null",
+    "number",
+    "object",
+    "string",
+    "symbol",
+    "undefined",
+    "unknown",
+    "void",
+];
+
+// Contextual keywords of TypeScript. They are legal type names, but the generated modules use
+// them as modifiers and clause keywords (`export async function`, `import type { .. } from`,
+// `as const`), so a shared type of the same name would make the module-level scan for the
+// shared types a module references mistake those uses for references.
+const TS_CONTEXTUAL_KEYWORDS: [&str; 20] = [
+    "abstract",
+    "accessor",
+    "as",
+    "asserts",
+    "assert",
+    "async",
+    "constructor",
+    "declare",
+    "from",
+    "get",
+    "global",
+    "infer",
+    "keyof",
+    "of",
+    "readonly",
+    "satisfies",
+    "set",
+    "type",
+    "unique",
+    "using",
+];
+
+// Global types the TypeScript backends name in emitted signatures and row types. An
+// `export interface` of the same name shadows the global throughout the module (`Promise` makes
+// `Promise<Row>` fail with TS2315).
+const TS_EMITTED_GLOBAL_TYPE_NAMES: [&str; 8] = [
+    "Array",
+    "Buffer",
+    "Date",
+    "Map",
+    "Pick",
+    "Promise",
+    "Record",
+    "Uint8Array",
+];
+
+// Reject a `-- @row` name the target language cannot declare a type under, or that a name the
+// generated module already binds or uses would shadow.
+//
+// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
+// `export interface class` and fail only when the generated file is compiled. A TypeScript
+// manifest lists its reserved words in `[naming] reserved_bindings`; the predefined type names
+// are rejected as well, and so is any name the backend's file header imports or declares
+// (`@row PoolClient` against `import type { PoolClient } from "pg"`).
+fn check_named_row_type_name(analyzed: &AnalyzedQuery, backend: &dyn CodegenBackend) -> Result<(), ScytheError> {
+    let manifest = backend.manifest();
+    let Some(name) = named_row_type(analyzed, manifest) else {
+        return Ok(());
+    };
+    let is_reserved = manifest.naming.reserved_bindings.contains(&name)
+        || TS_PREDEFINED_TYPE_NAMES.contains(&name.as_str())
+        || TS_CONTEXTUAL_KEYWORDS.contains(&name.as_str());
+    if is_reserved {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') is a reserved or contextual keyword in TypeScript and cannot name a type; \
+             choose another name, \
+             e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
+    if TS_EMITTED_GLOBAL_TYPE_NAMES.contains(&name.as_str()) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') would shadow the global `{name}` type that the generated signatures use; \
+             choose another name, e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
+    if header_bindings(&backend.file_header()).contains(&name) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') is a name the generated module already imports or declares; choose \
+             another name, e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
+    Ok(())
+}
+
+// The names a generated file header binds: what its `import` statements bring in (named,
+// default and namespace imports, after any `as`) and what its top-level `function`, `const`,
+// `class`, `interface` and `type` declarations declare.
+fn header_bindings(header: &str) -> AHashSet<String> {
+    let identifier = |text: &str| -> String {
+        text.trim()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+            .collect()
+    };
+    let mut bindings = AHashSet::new();
+    for line in header.lines() {
+        if let Some(import) = line.strip_prefix("import ") {
+            let import = import.strip_prefix("type ").unwrap_or(import);
+            let clause = import.split(" from ").next().unwrap_or(import);
+            if let Some((_, rest)) = clause.split_once('{')
+                && let Some((named, _)) = rest.split_once('}')
+            {
+                for entry in named.split(',') {
+                    let entry = entry.trim().strip_prefix("type ").unwrap_or(entry.trim());
+                    bindings.insert(identifier(entry.rsplit(" as ").next().unwrap_or(entry)));
+                }
+            }
+            let default = clause.split('{').next().unwrap_or(clause).trim().trim_end_matches(',');
+            if !default.is_empty() {
+                bindings.insert(identifier(default.rsplit(" as ").next().unwrap_or(default)));
+            }
+            continue;
+        }
+        let declaration = line.strip_prefix("export ").unwrap_or(line);
+        let declaration = declaration.strip_prefix("async ").unwrap_or(declaration);
+        if let Some((keyword, rest)) = declaration.split_once(' ')
+            && matches!(keyword, "function" | "const" | "let" | "class" | "interface" | "type")
+        {
+            bindings.insert(identifier(rest));
+        }
+    }
+    bindings.remove("");
+    bindings
+}
+
+// Determine the struct name for a query (named row, model struct or row struct).
 fn determine_struct_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> String {
-    if let Some(ref table_name) = analyzed.source_table {
+    if let Some(named) = named_row_type(analyzed, manifest) {
+        named
+    } else if let Some(ref table_name) = analyzed.source_table {
         model_struct_name(table_name, &manifest.naming)
     } else {
         row_struct_name(&analyzed.name, &manifest.naming)
@@ -222,6 +422,15 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     overrides: &[TypeOverride],
     nested_composite_names: &AHashSet<String>,
 ) -> Result<GeneratedCode, ScytheError> {
+    backends::reject_unbindable_optional(analyzed, backend)?;
+    backends::reject_unsupported_variants(analyzed, backend)?;
+    let typed = backends::with_typed_optional_placeholders(analyzed, backend)?;
+    let analyzed = typed.as_ref().unwrap_or(analyzed);
+    let composites = backends::with_typed_composite_placeholders(analyzed, backend);
+    let analyzed = composites.as_ref().unwrap_or(analyzed);
+    let named = result_names::with_named_result_columns(analyzed, backend)?;
+    let analyzed = named.as_ref().unwrap_or(analyzed);
+
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");
 
@@ -251,6 +460,8 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         manifest,
         overrides,
     )?;
+    backends::check_positional_placeholder_count(analyzed, backend.sql_dialect())?;
+    backends::check_numbered_placeholders_resolve(analyzed, backend.sql_dialect())?;
     let params = resolve::resolve_params(&analyzed.params, manifest, overrides, source_table)?;
 
     let mut result = GeneratedCode::default();
@@ -276,14 +487,19 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
 
     if needs_row_struct && !analyzed.columns.is_empty() {
-        if let Some(ref table_name) = analyzed.source_table {
+        if named_row_type(analyzed, manifest).is_some() {
+            check_named_row_type_name(analyzed, backend)?;
+            // The doc name is the shared type's own name, not this query's: two queries
+            // declaring one row type must render byte-identical declarations, or the file
+            // assembler would see a conflict where there is none.
+            result.row_struct = Some(backend.generate_struct_decl(&struct_name, &struct_name, &columns)?);
+        } else if let Some(ref table_name) = analyzed.source_table {
             result.model_struct = Some(backend.generate_model_struct(table_name, &columns)?);
         } else {
             result.row_struct = Some(backend.generate_row_struct(&analyzed.name, &columns)?);
         }
     }
 
-    let mut extra_defs = String::new();
     let reachable_composites = reachable_composite_names(analyzed, &nested_refs);
     for comp in composites_in_dependency_order(&analyzed.composites) {
         // `analyzed.composites` covers types reachable from the top-level
@@ -300,16 +516,20 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         }
         let from_nested = nested_refs.composites.contains(comp.sql_name.as_str())
             || nested_composite_names.contains(comp.sql_name.as_str());
-        if !extra_defs.is_empty() {
-            extra_defs.push_str("\n\n");
-        }
-        if from_nested {
-            extra_defs.push_str(&backend.generate_composite_def_for_nested(comp)?);
+        let code = if from_nested {
+            backend.generate_composite_def_for_nested(comp)?
         } else {
-            extra_defs.push_str(&backend.generate_composite_def(comp)?);
+            backend.generate_composite_def(comp)?
+        };
+        if !code.is_empty() {
+            result.composite_defs.push(NestedStructDef {
+                name: comp.sql_name.clone(),
+                code,
+            });
         }
     }
-    if !extra_defs.is_empty() {
+    if !result.composite_defs.is_empty() {
+        let extra_defs = join_defs(&result.composite_defs);
         if let Some(ref mut existing) = result.model_struct {
             existing.push_str("\n\n");
             existing.push_str(&extra_defs);
@@ -319,6 +539,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
     result.nested_struct_defs = nested_struct_defs;
     result.degraded_nested_structs = nested_degradations;
+    result.support_defs = backend.generate_support_defs(analyzed, &columns, &params)?;
 
     if analyzed.command == QueryCommand::Grouped {
         let group_by = analyzed.group_by.as_ref().ok_or_else(|| {
@@ -413,6 +634,11 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
 
     Ok(result)
+}
+
+fn join_defs(defs: &[NestedStructDef]) -> String {
+    let code: Vec<&str> = defs.iter().map(|def| def.code.as_str()).collect();
+    code.join("\n\n")
 }
 
 /// Catalog types reachable from a nested-aggregate struct the backend
@@ -538,8 +764,8 @@ pub(crate) fn unwrap_containers(neutral: &str) -> &str {
     loop {
         if let Some(inner) = current.strip_prefix("array<").and_then(|r| r.strip_suffix('>')) {
             current = inner.trim();
-        } else if let Some(inner) = current.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
-            current = inner.trim();
+        } else if let Some(inner) = scythe_core::analyzer::strip_nullable(current) {
+            current = inner;
         } else {
             return current;
         }
@@ -553,7 +779,7 @@ pub(crate) fn unwrap_containers(neutral: &str) -> &str {
 /// Matches the `prefix + sql_name` neutral type after [`unwrap_containers`],
 /// the same rule `generate_enum_defs_via_backend` uses, so "reachable from
 /// columns" means the same thing in both places.
-fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
+pub fn type_referenced_by_columns(analyzed: &AnalyzedQuery, prefix: &str, sql_name: &str) -> bool {
     let neutral = format!("{prefix}{sql_name}");
     analyzed
         .columns
@@ -771,7 +997,7 @@ pub(crate) fn nested_struct_shape(neutral_type: &str) -> Option<NestedColumnShap
             name: inner,
         });
     };
-    match element.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
+    match scythe_core::analyzer::strip_nullable(element) {
         Some(name) => Some(NestedColumnShape {
             is_array: true,
             element_nullable: true,
@@ -945,7 +1171,7 @@ pub fn load_or_default_manifest() -> Result<BackendManifest, ScytheError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig, NestedFieldInfo};
     use scythe_core::parser::QueryCommand;
@@ -1067,6 +1293,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1092,6 +1319,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1131,6 +1359,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1551,6 +1780,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1595,6 +1825,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -2150,7 +2381,14 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }],
-            Vec::new(),
+            vec![AnalyzedParam {
+                name: "address".to_string(),
+                neutral_type: "composite::user_address".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+                sql_type: None,
+            }],
         );
         query.composites = vec![CompositeInfo {
             sql_name: "user_address".to_string(),
@@ -2427,7 +2665,7 @@ mod tests {
 
     /// Every backend `get_backend` recognizes, keyed by its canonical
     /// (first-listed) name in `backends::get_backend`'s match arms.
-    const ALL_BACKEND_NAMES: &[&str] = &[
+    pub(crate) const ALL_BACKEND_NAMES: &[&str] = &[
         "rust-sqlx",
         "rust-tokio-postgres",
         "python-psycopg3",
@@ -2652,6 +2890,58 @@ mod tests {
         },
     ];
 
+    /// The placeholder count check lexes under `backend.sql_dialect()`, so it
+    /// must be the dialect of the engine the backend was requested for. The
+    /// expectation is written out here, not derived from the engine name the
+    /// way the implementation does, so a wrong mapping fails.
+    #[test]
+    fn test_sql_dialect_matches_the_requested_engine_for_every_backend() {
+        use scythe_core::SqlDialect::{MsSql, MySQL, Oracle, PostgreSQL, SQLite, Snowflake};
+        const ENGINE_DIALECTS: &[(&str, scythe_core::SqlDialect)] = &[
+            ("postgresql", PostgreSQL),
+            ("cockroachdb", PostgreSQL),
+            ("mysql", MySQL),
+            ("mariadb", MySQL),
+            ("sqlite", SQLite),
+            ("duckdb", PostgreSQL),
+            ("redshift", PostgreSQL),
+            ("mssql", MsSql),
+            ("oracle", Oracle),
+            ("snowflake", Snowflake),
+        ];
+        let expected_dialect = |engine: &str| {
+            ENGINE_DIALECTS
+                .iter()
+                .find_map(|(name, dialect)| (*name == engine).then_some(*dialect))
+                .unwrap_or_else(|| panic!("engine {engine} has no expected dialect in ENGINE_DIALECTS"))
+        };
+        for &name in ALL_BACKEND_NAMES {
+            let mut engines: Vec<String> = ENGINE_DIALECTS
+                .iter()
+                .map(|(engine, _)| *engine)
+                .filter(|engine| get_backend(name, engine).is_ok())
+                .map(str::to_string)
+                .collect();
+            assert!(
+                !engines.is_empty(),
+                "{name}: no engine in ENGINE_DIALECTS builds this backend"
+            );
+            for engine in &engines.clone() {
+                let backend = get_backend(name, engine).unwrap();
+                engines.extend(backend.supported_engines().iter().map(|e| (*e).to_string()));
+            }
+            for engine in engines {
+                let backend = get_backend(name, &engine)
+                    .unwrap_or_else(|err| panic!("{name} advertises engine {engine} but cannot build it: {err}"));
+                assert_eq!(
+                    backend.sql_dialect(),
+                    expected_dialect(&engine),
+                    "{name} built for {engine}"
+                );
+            }
+        }
+    }
+
     /// Ratcheting guard for #164: `SELECT *` must declare and reference the
     /// same struct name. Every backend not in [`KNOWN_DIVERGENT_BACKENDS`]
     /// or [`NOT_APPLICABLE_BACKENDS`] must agree; every backend in
@@ -2735,6 +3025,183 @@ mod tests {
             failures.len(),
             ALL_BACKEND_NAMES.len(),
             failures.join("\n")
+        );
+    }
+
+    /// A `?` glued to an operator is a placeholder followed by that operator
+    /// outside PostgreSQL, so every backend that targets another engine rewrites
+    /// it under its own dialect, in agreement with the placeholder count check.
+    #[test]
+    fn non_postgresql_backends_rewrite_a_question_mark_glued_to_an_operator_as_a_placeholder() {
+        let cases = [
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = %s-1",
+            ),
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE %s||'%%'",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?-1",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?||'%'",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?1-1",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?1||'%'",
+            ),
+        ];
+        for (name, engine, sql, expected) in cases {
+            let query = make_query(
+                "FindT",
+                QueryCommand::Many,
+                sql,
+                vec![AnalyzedColumn {
+                    name: "id".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    ..Default::default()
+                }],
+                vec![AnalyzedParam {
+                    name: "c".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    position: 1,
+                    source_relation: None,
+                    sql_type: None,
+                }],
+            );
+            let backend = get_backend(name, engine).unwrap();
+            let query_fn = generate_with_backend(&query, &*backend)
+                .unwrap_or_else(|err| panic!("{name} ({engine}): {sql}: {err}"))
+                .query_fn
+                .unwrap();
+            assert!(query_fn.contains(expected), "{name} ({engine}): {sql}\n{query_fn}");
+        }
+    }
+
+    fn named_row_query(row_name: &str) -> AnalyzedQuery {
+        let mut query = make_query(
+            "GetUser",
+            QueryCommand::One,
+            "SELECT id FROM users LIMIT 1",
+            vec![AnalyzedColumn {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                ..Default::default()
+            }],
+            vec![],
+        );
+        query.row_name = Some(row_name.to_string());
+        query
+    }
+
+    #[test]
+    fn named_row_may_not_shadow_a_name_the_generated_module_imports() {
+        for (backend_name, engine, row_name) in [
+            ("typescript-pg", "postgresql", "PoolClient"),
+            ("typescript-better-sqlite3", "sqlite", "Database"),
+            ("typescript-mysql2", "mysql", "RowDataPacket"),
+        ] {
+            let backend = get_backend(backend_name, engine).unwrap();
+            let message = generate_with_backend(&named_row_query(row_name), &*backend)
+                .expect_err(&format!("{backend_name}: @row {row_name} must be rejected"))
+                .to_string();
+            assert!(
+                message.contains(&format!("@row '{row_name}' (query 'GetUser')")),
+                "{backend_name}: {message}"
+            );
+            assert!(
+                message.contains("already imports or declares") && message.contains(&format!("`{row_name}Row`")),
+                "{backend_name}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_row_may_not_shadow_a_global_type_or_reuse_a_contextual_keyword() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+        for (row_name, expected) in [
+            ("Promise", "would shadow the global `Promise` type"),
+            ("Array", "would shadow the global `Array` type"),
+            ("Record", "would shadow the global `Record` type"),
+            ("Date", "would shadow the global `Date` type"),
+            ("Buffer", "would shadow the global `Buffer` type"),
+            ("async", "reserved or contextual keyword"),
+            ("type", "reserved or contextual keyword"),
+            ("from", "reserved or contextual keyword"),
+        ] {
+            let message = generate_with_backend(&named_row_query(row_name), &*backend)
+                .expect_err(&format!("@row {row_name} must be rejected"))
+                .to_string();
+            assert!(
+                message.contains(&format!("@row '{row_name}' (query 'GetUser')")) && message.contains(expected),
+                "{row_name}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_row_keeps_names_that_only_resemble_an_import() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+        for row_name in ["UserRow", "PoolClientRow", "poolClient"] {
+            let generated = generate_with_backend(&named_row_query(row_name), &*backend).unwrap();
+            assert!(
+                generated.row_struct.unwrap().starts_with(&format!(
+                    "/** Row type for {row_name} queries. */\nexport interface {row_name} {{"
+                )),
+                "{row_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_bindings_lists_imported_and_declared_names() {
+        let header = "import type { PoolClient, Other as Renamed, type Typed } from \"pg\";\n\
+                      import type Database from \"better-sqlite3\";\n\
+                      import * as zod from \"zod\";\n\
+                      import { z } from \"zod\";\n\
+                      function normalizeRow(row: unknown) {}\n\
+                      export const Helper = 1;\n\
+                      type Local = string;\n";
+
+        let mut bindings: Vec<String> = header_bindings(header).into_iter().collect();
+        bindings.sort();
+
+        assert_eq!(
+            bindings,
+            [
+                "Database",
+                "Helper",
+                "Local",
+                "PoolClient",
+                "Renamed",
+                "Typed",
+                "normalizeRow",
+                "z",
+                "zod"
+            ]
         );
     }
 }

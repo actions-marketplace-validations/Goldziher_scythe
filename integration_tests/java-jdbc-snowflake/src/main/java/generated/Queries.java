@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=java-jdbc engine=snowflake schema=sch2:c91500313602fb46 queries=q1:4bc3d50da85e2742 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=java-jdbc engine=snowflake schema=sch3:c91500313602fb46 queries=q1:4bc3d50da85e2742 options=opt1:cbf29ce484222325
 package generated;
 
 import java.math.BigDecimal;
@@ -149,7 +149,7 @@ public static void createUser(Connection conn, @Nonnull String name, @Nullable S
     }
 }
 
-public static void updateUserEmail(Connection conn, @Nonnull String email, long id) throws SQLException {
+public static void updateUserEmail(Connection conn, @Nullable String email, long id) throws SQLException {
     try (var ps = conn.prepareStatement("UPDATE users SET email = ?, updated_at = CURRENT_TIMESTAMP() WHERE id = ?")) {
         ps.setString(1, email);
         ps.setLong(2, id);

@@ -27,7 +27,9 @@ version = "1"
 name = "main"                          # Block name (used in CLI output)
 engine = "postgresql"                  # Database engine: postgresql, mysql, sqlite
 schema_source = "parse"                # Catalog source: parse (default) or execute
+migration_format = "plain"             # plain (default), dbmate, goose, node-pg-migrate or updown
 schema = ["sql/schema/*.sql"]          # Glob patterns for DDL files
+# schema_external = ["sql/external.sql"]  # Type-only DDL files, never migrations
 queries = ["sql/queries/*.sql"]        # Glob patterns for annotated query files
 output = "src/generated"               # Output directory for generated code
 
@@ -69,6 +71,8 @@ performance = "warn"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `version` | string | yes | Config version. Currently `"1"`. |
+| `strict` | bool | no | Run the `check` query rules before `scythe generate` writes anything, and fail on an error-severity finding. Default `false`. Equivalent to `scythe generate --strict`; see the [CLI reference](/guide/cli-reference/). |
+| `array_elements` | string | no | `"non_null"` (default) or `"nullable"`: whether array parameters take NULL elements. `"nullable"` types every array parameter as `array<nullable<T>>` (`Array<number | null>` in TypeScript); `-- @nullable_elements` still applies to a single parameter under `"non_null"`. Any other value is a config error. Read by `generate`, `check` and `lint`. |
 
 ### `[[sql]]`
 
@@ -77,17 +81,98 @@ performance = "warn"
 | `name` | string | yes | Name for this SQL block. |
 | `engine` | string | yes | Database dialect: `postgresql`, `mysql`, `sqlite`, `duckdb`, `cockroachdb`, `mssql`, `oracle`, `mariadb`, `redshift`, `snowflake`. |
 | `schema_source` | string | no | Build the catalog by parsing DDL (`"parse"`, default) or executing trusted DDL in an embedded database (`"execute"`). Execute mode supports `sqlite`, `sqlite3`, and `duckdb`. |
-| `schema` | string[] | yes | Glob patterns for schema DDL files. Relative patterns resolve against the config file's directory. |
+| `migration_format` | string | no | How the schema files are laid out as migrations: `"plain"` (default), `"dbmate"`, `"goose"`, `"node-pg-migrate"` or `"updown"`. Only the up part of each migration feeds the catalog. See [Migration files](#migration-files). |
+| `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order. Relative patterns resolve against the config file's directory. See [Migration files](#migration-files). |
+| `schema_external` | string[] | no | Glob patterns for type-only DDL files: tables, types or functions that something else creates, such as a library that sets up its own tables at runtime. They feed the catalog for `generate`, `check`, `lint` and the `check --database-url` drift comparison, loaded before the `schema` files and always read as plain SQL. `scythe migrate` never applies, lists or baselines them, and `scythe audit`, `scythe fmt` and the migration rules do not examine them. A file that `schema` also matches is an error. See [Snapshot](/scythe/guide/cli-reference/#snapshot) to generate one. See [External schema files](#external-schema-files). |
 | `queries` | string[] | yes | Glob patterns for annotated query files. Relative patterns resolve against the config file's directory. |
+| `fragments` | string[] | no | Glob patterns for files holding `-- @fragment` definitions shared by the queries of this block, in addition to fragments defined in the query files. Each pattern must match at least one file. A file also matched by `queries` is read once; a file only listed here may hold nothing but definitions. See [@fragment and @include](/guide/annotations/#fragment-and-include). |
 | `output` | string | no | **Legacy.** Output directory used only as the default for the legacy `[sql.gen.<lang>]` table form below. Ignored by the `[[sql.gen]]` array form -- each array target needs its own `output` key. Defaults to `"generated"` when `gen` is absent entirely. A relative path resolves against the config file's directory. |
 | `gen` | table | no | Code generation options per language. |
 | `type_overrides` | array | no | Type mapping overrides. |
+
+### Migration files
+
+The entries of `schema` are read in list order. Each entry is expanded and sorted on its own, and the
+files it matches are put in natural order: runs of digits compare by value, so `2_init.sql` comes
+before `10_add.sql` and `20240102_b.sql` before `20240101120000_a.sql`. Paths compare directory by
+directory, and everything else compares byte by byte, so the order is the same on every platform.
+Numeric order can differ from the lexicographic order dbmate applies: timestamps of different lengths
+(`20240102_b.sql` and `20240101120000_a.sql`) sort by value here and character by character there. Use the
+list order to put baseline DDL first and views or functions last:
+
+```toml
+schema = ["schema/external.sql", "migrations/*.sql", "schema/views.sql"]
+```
+
+`migration_format` says how migrations are laid out, so that only the up direction is read:
+
+| Value | Layout |
+|-------|--------|
+| `plain` | Each file is one up-only migration (atlas, sqlx, graphile-migrate). A file that nevertheless holds a dbmate `-- migrate:down` or goose `-- +goose Down` marker line is read only up to the first of them. Default. |
+| `dbmate` | One file per migration with `-- migrate:up` and `-- migrate:down` sections. |
+| `goose` | One file per migration with `-- +goose Up` and `-- +goose Down` sections, and optional `-- +goose StatementBegin` / `-- +goose StatementEnd` pairs. |
+| `node-pg-migrate` | One file per migration with `-- Up Migration` and `-- Down Migration` sections. |
+| `updown` | Paired `*.up.sql` and `*.down.sql` files (golang-migrate, sqlx). Only the `*.up.sql` files are read. |
+
+With `dbmate`, `goose` or `node-pg-migrate`, scythe reads the text between the up marker and the down marker and fails
+instead of guessing when a file is malformed: no up marker, a second up marker, a down marker before the
+up marker, SQL before the up marker, or unbalanced `StatementBegin` / `StatementEnd` markers in the up
+section. A marker is a `--` comment that is the only thing on its line and starts outside any string,
+block comment or `$$` function body, so a body that mentions `-- migrate:down` does not end the section.
+node-pg-migrate finds its markers ignoring case and with any run of dashes and spaces after the leading
+`--`, so `--up migration` and `-- DOWN MIGRATION` are markers too, and scythe reads them the same way. A
+node-pg-migrate file with no marker at all is one up migration, as it is for node-pg-migrate.
+A leading byte order mark is ignored, and what counts as a comment before the up marker follows the
+block's `engine` (a `# note` line is one for MySQL). Everything outside the up section is blanked, not
+removed, so the line numbers of `scythe audit` findings are those of the file.
+
+With these formats, and with `updown`, the markers of the other tool are ordinary comments and no file is
+scanned for down markers. Only `plain` stops at a dbmate or goose down marker, and it does not know
+node-pg-migrate, whose loose markers also match ordinary comments: set `migration_format = "node-pg-migrate"`
+to read such files. `dbmate`, `goose` and
+`node-pg-migrate` cannot be combined with `schema_source = "execute"`, because the embedded database would
+run the down sections too; `updown` can, since the down files are never read.
+
+With `updown`, a glob such as `migrations/*.sql` can match both files of each pair; the `*.down.sql` files
+are dropped. The suffixes match ignoring case (`1_a.DOWN.SQL`), the rest of the name exactly. A `*.down.sql`
+file without its `*.up.sql` sibling, or a pattern that matches only down files, is an error. Files with neither suffix are read as written.
+
+`scythe fmt` is not a replay: it formats every file the `schema` globs match, up and down sections of both
+directions included, whatever `migration_format` says.
+
+### External schema files
+
+`schema` doubles as the migration list for `scythe migrate`, so a file in it is applied to the database. List
+a file in `schema_external` instead when it only declares objects that something else creates, so that
+queries over them still type-check:
+
+```toml
+schema = ["db/migrations/*.sql"]
+schema_external = ["db/external.sql"]
+```
+
+External files are loaded into the catalog before the `schema` files, so migrations can reference their
+objects, and are read as plain SQL whatever `migration_format` says. `scythe migrate` ignores them and
+`scythe audit` and the migration lint rules do not examine them. `scythe check --database-url` counts their
+objects as declared, so a live table they describe is not reported as undeclared, and a table they describe
+that the live database lacks is reported as declared but missing: list it in
+[`[check] ignore_objects`](#check) when the database does not always have it. `scythe fmt` does not format
+them, since they mirror DDL a library owns. They load before the `schema` files, so an external file cannot
+reference a table that a migration creates, and a name that an external file and a migration both create
+follows the usual replay rules for a second `CREATE`. Listing the same file in `schema` and
+`schema_external`, also through a symlink or by absolute path, is an error, and so is a `schema_external`
+pattern that matches no file for `generate`, `check`, `lint` and `audit`. `scythe migrate` never reads the
+files, so a pattern that matches nothing is no error there; only a file also matched by `schema` is.
 
 ### Schema source
 
 `schema_source = "parse"` reads the configured DDL without executing it. It remains the default and
 supports every configured engine. Omitting `schema_source` produces the same catalog and generated
 output as previous releases.
+
+In parse mode, schema files are replayed in order, each from the start with no `search_path` of its own: a
+`SET search_path` in one PostgreSQL file does not affect the next. See
+[PostgreSQL schema files](/scythe/databases/postgresql/#schema-files).
 
 Use `schema_source = "execute"` when your schema depends on migrations or engine behavior that static
 DDL parsing cannot resolve. Execute mode runs the configured schema files in a fresh in-memory database,
@@ -181,17 +266,23 @@ error: failed to parse config 'scythe.toml': TOML parse error at line 4, column 
 | `outer_join_unions` | bool | no | Emit outer-join nullability as a discriminated union. TypeScript backends only. See below. |
 | `structs_only` | bool | no | Suppress generated query functions, emitting only row/struct types. TypeScript backends and `rust-sqlx`. |
 | `field_case` | string | no | Case convention for generated column/param field names. TypeScript and Java/Kotlin backends. See below. |
+| `bigint` | string | no | `typescript-pg` only. Type node-postgres `int8` values: `string` (default), `number`, or `bigint`. See below. |
+| `zod_parse` | bool | no | `typescript-pg` only. With `row_type = "zod"`, validate every returned row with the Zod schema. See below. |
+| `output_layout` | string | no | TypeScript backends (not `javascript-*`). `single` (default) writes one file; `per_file` writes one module per query file. See below. |
+| `json_types_import` | string | no | TypeScript backends (not `javascript-*`). Module the types named by `-- @json` annotations are imported from. See below. |
+| `batch_transaction` | string | no | `typescript-pg` only. Transaction control for `:batch`: `savepoint` (default), `begin`, or `none`. See below. |
 | `namespace` | string | no | PHP namespace for generated code. PHP backends only. See below. |
 | `extension_functions` | bool | no | Generate idiomatic Kotlin extension functions. Kotlin backends only. See below. |
 | `serde` | bool | no | Add `serde::Serialize, serde::Deserialize` to every generated struct and enum derive list. `rust-sqlx`, `rust-tokio-postgres`, `rust-tiberius`, `rust-sibyl` only. |
 | `derive` | string | no | Comma-separated list of additional derive macros to append (e.g. `derive = "PartialEq, Hash"`). `rust-sqlx`, `rust-tokio-postgres`, `rust-tiberius`, `rust-sibyl` only. |
 
-`row_type`, `outer_join_unions`, `structs_only`, and `field_case` are the only options every
-TypeScript backend accepts (`typescript-pg`, `typescript-postgres`, `typescript-kysely`,
-`typescript-mysql2`, `typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`,
-`typescript-duckdb`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
-`typescript-wasm-sqlite`); `namespace` and `extension_functions` are not on that list. Setting either
-on a TypeScript target fails with the `unknown option` error shown below — see the caution box.
+`row_type`, `outer_join_unions`, `structs_only`, and `field_case` are the options every TypeScript
+backend accepts (`typescript-pg`, `typescript-postgres`, `typescript-kysely`, `typescript-mysql2`,
+`typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`, `typescript-duckdb`,
+`typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`);
+`typescript-pg` additionally accepts `bigint` and `batch_transaction`. `namespace` and
+`extension_functions` are not on that list. Setting either on a TypeScript target fails with the
+`unknown option` error shown below — see the caution box.
 
 The ten `javascript-*` names (`javascript-pg`, `javascript-postgres`, `javascript-mysql2`,
 `javascript-better-sqlite3`, `javascript-duckdb`, `javascript-node-sqlite`, `javascript-wasm-sqlite`,
@@ -212,7 +303,7 @@ of doing nothing:
 
 ```text
 error: backend 'typescript-pg' apply_options failed: unknown option 'row_typ' (did you mean 'row_type'?):
-  valid options are row_type, outer_join_unions, structs_only, field_case
+  valid options are row_type, outer_join_unions, structs_only, field_case, bigint, zod_parse, batch_transaction
 ```
 
 If you hit this after upgrading, remove the offending key or fix the typo the error suggests. This
@@ -318,6 +409,11 @@ names, bound parameter order) is unaffected.
 | `"snake_case"` | (default) Field names mirror SQL column/param names as-is |
 | `"camelCase"` | Field names are converted to camelCase |
 
+A **quoted** SQL identifier always keeps its literal casing, under either value: `SELECT
+"createdAt"` declares `createdAt`, because that is the key the driver returns. Only an unquoted
+identifier is case-transformed. (A quoted name that is not a valid identifier, such as `"my col"`,
+still gets the backend's quoting or mangling rule.)
+
 Those two values are the whole vocabulary; anything else fails `scythe generate` with an error naming
 the backend and the rejected value.
 
@@ -391,6 +487,142 @@ error: columns 'user_id' and 'userId' both resolve to field name 'userId' under 
 
 `field_case` is a backend option, not a manifest field: a manifest's `[naming]` table cannot set it
 (see `manifest` below), so a partial manifest override cannot silently disable it.
+
+### `bigint`
+
+`typescript-pg` only. Controls how a PostgreSQL `bigint` / `int8` (`COUNT(*)`, `SUM(int)`,
+`row_number()`, a `BIGINT` column) is typed, and how the generated code reads it.
+
+| Value | Node-postgres runtime | TypeScript |
+|-------|-----------------------|------------|
+| `"string"` | (default) a string | `string` |
+| `"number"` | a number, after `registerScytheTypeParsers` | `number` |
+| `"bigint"` | a `bigint`, after `registerScytheTypeParsers` | `bigint` |
+
+The driver returns `int8` as a string by default, so `"string"` is the only mapping that matches the
+driver without extra setup. For `"number"` and `"bigint"` the generated file exports
+`registerScytheTypeParsers(types)`, which installs parsers for OID 20 (`int8`) and OID 1016
+(`int8[]`, in any number of dimensions; a `NULL` element becomes `null`). Importing the file has no side effect; call the helper once at start-up:
+
+```typescript
+import { types } from "pg";
+import { registerScytheTypeParsers } from "./generated/queries.js";
+
+registerScytheTypeParsers(types);
+```
+
+With `output_layout = "per_file"` the helper lives in the shared `_common` module, so import it from there
+(`import { registerScytheTypeParsers } from "./generated/_common.js"`).
+
+The parsers are global to the `pg` module, so they affect every query in the process, including
+queries not generated by scythe. `"number"` accepts the precision loss above 2^53. A placeholder
+used only as a `LIMIT` or `OFFSET` row count is typed `number` under every setting; one that is also
+compared against a column (`WHERE id >= $1 LIMIT $1`) keeps the column's `int8` type.
+
+### `zod_parse`
+
+`typescript-pg` only, and only with `row_type = "zod"`. By default the Zod schemas describe the
+rows but the generated functions cast the driver result. `zod_parse = true` makes each query
+function return `Schema.parse(row)` (`z.array(Schema).parse(rows)` for `:many` and `:grouped`), so a
+mismatch throws a `ZodError`. A `:opt` query that finds no row still returns `null`.
+
+The schemas follow scythe's type mapping, which can differ from what the driver returns for a few
+types (for example `interval`), so enabling validation on such a column can reject valid rows. With
+`bigint = "bigint"` the schema expects a `bigint`, so validation only passes once
+`registerScytheTypeParsers` has been called (see [`bigint`](#bigint)); with `bigint = "string"`
+(the default) the schema expects the string the driver returns. `zod_parse` without
+`row_type = "zod"` is a configuration error.
+
+Validation covers the row's own scalar, array and nullable columns. The elements of a nested shape
+are not validated: a `json_agg(p.*) AS posts` column is checked to be an array, but its elements, a
+`row_to_json(u.*) AS author` object and a composite-typed column are typed with `z.custom<T>()`,
+which performs no runtime check. An element with a wrong field type therefore passes `parse` and
+reaches the caller typed as the generated interface. Scythe does not generate validators for these
+nested shapes.
+
+### `output_layout`
+
+TypeScript backends other than the `javascript-*` modes. `"single"` (default) writes one
+`queries.ts`. `"per_file"` writes one module per query file, mirroring the path under the output
+directory (`queries/users.sql` becomes `users.ts`, `queries/billing/invoices.sql` becomes
+`billing/invoices.ts`), plus `_common.ts` for declarations used by more than one module (named
+`@row` types, enums, composites, the bigint helper). Modules import from the shared module with
+relative `.js` specifiers (`./_common.js`, `../_common.js`), which resolve to the `.ts` sources
+under `node16`, `nodenext` and `bundler` module resolution. `_common.ts` is omitted when nothing is
+shared. Module paths are relative to the static prefix of the `queries` glob (`queries/**/*.sql`
+gives `queries`), so a query file added in a sibling directory never renames an existing module; when
+several globs have different prefixes, the deepest directory all matched files share is used. Two
+query files that map to the same module, or a query file named `_common`, are an error.
+Every module carries its own provenance header, and `scythe check` verifies all of them. A module's
+`queries=` fingerprint covers the whole query set and the queries assigned to that module, so two
+query files that swap their contents report drift on both modules. `scythe check` also
+reports (SC-PRV08) a generated module that no current query file maps to, which is what a moved or
+renamed query file leaves behind until `scythe generate` removes it. An unsupported backend rejects
+the option.
+
+`scythe generate` treats the output directory of a `per_file` target as its own: after every block
+has been written, it deletes every file there that has the target's extension, carries a complete
+scythe provenance header (version, backend, engine and schema) for the same backend and engine, and
+was not written by this run. That removes
+`_common.ts` once nothing is shared, the module of a deleted query file, and the `queries.ts` of an
+earlier `single` layout. A file without a provenance header, or one that cannot be read as text, is
+never touched, and `node_modules` and dot directories are not searched. A run that fails writes
+nothing it would clean up after, and deletes nothing; so does a run whose `--validate-output` check
+failed. A file another target of the same run wrote is never deleted, however the two paths are
+spelled. Switching back to `single` does not delete the
+per-file modules; remove them by hand.
+
+Give each configuration its own output directory, and do not nest one configuration's output
+inside another's: generated files of the same backend and engine below the output directory are
+indistinguishable from this target's stale ones. Two `[[sql]]` blocks that would write the same file
+(for instance `_common.ts` of two `per_file` blocks into one directory) are an error naming both,
+however the two `output` paths are spelled (`gen` and `gen/sub/..` are one directory). Every destination of every block is
+checked before the first file is written, so such a clash, like any other configuration error,
+writes nothing.
+
+### `json_types_import`
+
+TypeScript backends other than the `javascript-*` modes. `-- @json payload = SourceThread` emits
+`payload: SourceThread` and nothing else, so `tsc` fails with TS2304 unless the type is global. Set
+`json_types_import` to the module the types come from and the generated code starts with one
+`import type { ... } from "<module>";` naming every type the queries reference, sorted and without
+duplicates. A file whose queries reference no `@json` type gets no import.
+
+```toml
+[[sql.gen]]
+backend = "typescript-pg"
+output = "src/gen"
+json_types_import = "../types/json"
+```
+
+The specifier is written as given, so a relative one is relative to the generated file. With
+`output_layout = "per_file"` it is read as relative to the output directory and rebased for modules in
+subdirectories (`../types/json` becomes `../../types/json` in `billing/invoices.ts`); each module imports only
+the types its own queries reference; `.` and `..` are rebased the same way. The root identifier of every type
+path is imported (`Item` for `Item[]`, `Array<Item>` and `Record<string, Item>`; `models` for
+`models.Payload`). Names the resolver already maps (`int32`, `uuid`, `enum::status`, the manifest's scalar
+keys) and the TypeScript globals (`Array`, `Record`, `Partial`, `Date`, `Awaited`, `Error`, `Map`, ...) are
+left out, so a user type that shares a global's name is never imported: rename it or alias it in the module the
+specifier names. A `-- @type col = json_typed<Item>` annotation is imported like `@json`, and its argument
+must be a type name (`typeof x` and `Foo | null` are errors while `json_types_import` is set); a type attached
+through a `[[sql.type_overrides]]` entry is not.
+
+The specifier is written as given, so under `moduleResolution = "node16"` or `"nodenext"` include the
+extension yourself (`json_types_import = "../types/json.js"`). A type whose name equals a declaration or
+import of the module it lands in (an enum, a row type, `Pool`, `z`, or a declaration of the shared `_common.ts`)
+is an error naming the type; rename it. The value must be non-empty and free of quotes, backslashes, backticks
+and line breaks; a backend that does not write TypeScript modules rejects the option.
+
+### `batch_transaction`
+
+`typescript-pg` only. `:batch` helpers take the caller's client, so a hard-coded `BEGIN`/`COMMIT`
+committed the caller's open transaction. This option selects the behaviour:
+
+| Value | Generated body |
+|-------|----------------|
+| `"savepoint"` | (default) `SAVEPOINT scythe_batch` / `RELEASE` / `ROLLBACK TO` — joins the caller's transaction and never commits it. Fails loudly if the caller did not open one. |
+| `"begin"` | `BEGIN` / `COMMIT` / `ROLLBACK` — the old standalone behaviour. |
+| `"none"` | No transaction statements; the caller owns atomicity. |
 
 ### `namespace`
 
@@ -562,9 +794,63 @@ like `row_type` and `field_case`, requires the `[[sql.gen]]` array form above.
 | `db_type` | string | Target all columns whose *neutral* type matches this value (see [Custom Types](/scythe/guide/custom-types/) for what "neutral type" means here). |
 | `type` | string | Neutral type to use (e.g. `string`, `json`, `int64`). |
 
+### `[check]`
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. Both always leave out scythe's own `scythe_schema_migrations` table. |
+
+In a database shared with other tools, objects the project does not own (another library's tables,
+extension-created objects, a job queue's schema) would be reported as drift. A glob matches an object's
+qualified name (`schema.name`) or its bare `name`, ignoring case. The globs use the same syntax as
+`schema = [...]` (`*`, `?`, `[abc]`, `[!abc]`); `*` also matches the `.` between schema and name, and `**`
+means the same as `*`. A glob that is not valid fails the run, before any database is contacted, with an
+error that names it (`invalid glob 'queue[': ...`). A DDL object written without a schema is matched under the schema of the
+live object it compares against, so `public.users` also ignores `CREATE TABLE users`.
+
+```toml
+[check]
+ignore_objects = ["other_tool_*", "queue.*", "public.legacy_status"]
+```
+
+An ignored object is left out of both sides of the comparison, so it is never reported as undeclared,
+missing or mismatched. The drift check models tables, views, enum types and composite types (here
+`public.legacy_status` is an enum); functions and sequences are not compared, so listing them has no
+effect. `scythe check` prints how many live objects
+the globs matched; a count of zero means a glob matches nothing, usually a typo.
+
 ### `[lint]`
 
 See [Linting](/scythe/guide/linting/) for the full list of rules and categories.
+
+A `[lint.rules]` key that names no rule is reported once per run on stderr by `scythe check`,
+`scythe lint` and `scythe audit` (not by `audit --list-rules`, `--explain`, `--explain-locks` or
+`--cluster-scope`, which return before the check), with the closest known id when one is near:
+
+```text
+scythe lint: warning: [lint.rules] unknown rule id "SC-S1", did you mean "SC-S01"?
+```
+
+The entry is ignored and the exit code is unchanged. `SC-ALLOW01` and `SC-ALLOW02` are reported too:
+their severity is fixed (error and warning) and cannot be configured, and `-- @allow` cannot name them.
+Correct the malformed annotation behind `SC-ALLOW01`; remove the unused one behind `SC-ALLOW02`. Ids of
+user-defined rules (`[[audit.rule]]` and the files in `[audit] extra_rules`) are known if `scythe audit`
+would accept them (they start with `USER-`); an `extra_rules` file that does not load is named beside the
+unknown ids. Under `scythe generate --strict` (or `strict = true` under `[scythe]`) an unknown id is an
+error: nothing is written and the exit code is 1.
+
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `exclude` | array of strings | no | Globs, relative to the config file's directory, of `schema`/`queries` files `scythe fmt` leaves untouched (e.g. applied migrations). Combined with `--exclude`. Also applies to files named on the command line, so a pre-commit hook honours it. |
+
+Unknown keys under `[fmt]` are rejected. `[fmt] exclude` applies to `scythe fmt` only. See [Formatting](/scythe/guide/formatting/#excluding-files).
 
 ### `[lint.sqruff]`
 
@@ -601,14 +887,40 @@ api_schemas  = ["public", "api"]
 extra_rules  = ["./inspect-rules.toml"]
 ```
 
+### `[plan]`
+
+What [`scythe plan`](/scythe/guide/plan-apply/#configuration) compares. Its flags add to these settings, except
+`--schema`, which replaces `schemas`.
+
+```toml
+[plan]
+schemas = ["public", "app"]  # default: every user schema
+grants = true                # also plan privileges
+ownership = false            # also plan owners
+history_tables = []          # migration history tables to leave alone
+ignore_objects = []          # globs of objects only the database has
+```
+
 ### `[audit]`
 
-Configures `scythe audit`'s user-defined rules. See the [Audit guide](/scythe/guide/audit/#user-defined-rules)
-for the full field reference and available matchers. Custom rule IDs must be prefixed `USER-`.
+Configures `scythe audit`'s user-defined rules and how it derives a migration file's transaction state.
+See the [Audit guide](/scythe/guide/audit/#user-defined-rules) for the full field reference and available
+matchers. Custom rule IDs must be prefixed `USER-`. `migration_transaction` (`"auto"` by default,
+`"per-file"` or `"none"`) says whether the migration runner wraps each file in a transaction; see
+[Migration context](/scythe/guide/audit/#migration-context). `[audit.migration]` (`pg_version`, default
+`15`; `lock_timeout_set_externally`; `stable_functions`) tells the migration rules which PostgreSQL the
+migrations run on and what the role sets; an unknown key is an error. See
+[Server settings](/scythe/guide/audit/#server-settings).
 
 ```toml
 [audit]
+migration_transaction = "auto"
 extra_rules = ["./security_rules.toml"]
+
+[audit.migration]
+pg_version = 15
+lock_timeout_set_externally = false
+stable_functions = []
 
 [[audit.rule]]
 id = "USER-001"

@@ -1,6 +1,6 @@
 //! `scythe inspect` — connect to a live database and run operational health
 //! checks, emitting findings in the same reporter shapes used by `scythe
-//! audit` (human / SARIF / JSON).
+//! audit` (human, SARIF, JSON, GitHub, JUnit, GitLab or GCC).
 //!
 //! Phase 1C additions:
 //! - `[inspect]` config section in `scythe.toml` (database_url, api_schemas,
@@ -8,16 +8,17 @@
 //! - `--explain <CHECK_ID>` flag: prints full rationale without a DB connection.
 //! - Suppression engine applied to findings before emission.
 //! - Severity overrides applied to the registry before running.
-//! - URL precedence: CLI positional > `$DATABASE_URL` > `$SCYTHE_DATABASE_URL`
-//!   > `[inspect].database_url` in `scythe.toml`.
+//! - URL precedence: the CLI positional, then `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then
+//!   `[inspect].database_url` in `scythe.toml`, then the libpq variables (`PGHOST`, `PGDATABASE`,
+//!   ...) for PostgreSQL.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
 use scythe_inspect::{
-    CheckRegistry, DbDriver, InspectConfig, InspectError, MySqlDriver, PostgresDriver, SuppressionEngine,
-    UnsupportedDriver, parse_inspect_section,
+    CheckRegistry, DbDriver, InspectConfig, InspectError, InspectSettings, MySqlDriver, PostgresDriver,
+    SuppressionEngine, UnsupportedDriver, parse_inspect_section, skipped_notes,
 };
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{Severity, emit_findings};
@@ -29,7 +30,7 @@ const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct RunInspectOpts {
     /// Positional database URL, if supplied.
     pub database_url: Option<String>,
-    /// Reporter format string (human / sarif / json).
+    /// Reporter format string (human / sarif / json / github / junit / gitlab / gcc).
     pub format: String,
     /// `--list-checks` flag: print the catalog and exit 0.
     pub list_checks: bool,
@@ -48,13 +49,12 @@ pub struct RunInspectOpts {
 }
 
 pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error>> {
-    let inspect_config: Option<InspectConfig> =
-        parse_inspect_section(Path::new(&opts.config_path)).unwrap_or_else(|e| {
-            eprintln!("scythe-inspect: warning: could not parse [inspect] config: {e}");
-            None
-        });
+    let inspect_config: Option<InspectConfig> = parse_inspect_section(Path::new(&opts.config_path))
+        .map_err(|e| format!("could not parse [inspect] config: {e}"))?;
 
-    let engine = resolve_engine(opts.dialect.as_deref(), opts.database_url.as_deref())?;
+    let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
+    let engine_url = resolve_url(opts.database_url.as_deref(), config_db_url).ok();
+    let engine = resolve_engine(opts.dialect.as_deref(), engine_url.as_deref())?;
 
     let registry = build_registry(opts.config_path.as_str(), &engine, &inspect_config)?;
 
@@ -70,8 +70,7 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+    let format = Format::parse_arg(&opts.format)?;
 
     let severity_floor = match opts.severity.as_deref() {
         Some(s) => Some(
@@ -80,10 +79,13 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
         None => None,
     };
 
-    let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
-    let url = resolve_url(opts.database_url.as_deref(), config_db_url)?;
+    let url = if engine == "postgres" {
+        resolve_postgres_url(opts.database_url.as_deref(), config_db_url)?
+    } else {
+        resolve_url(opts.database_url.as_deref(), config_db_url)?
+    };
 
-    let mut driver = build_driver_with_config(&engine, registry, &inspect_config);
+    let mut driver = build_driver_with_config(&engine, registry, &inspect_config)?;
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 
@@ -91,6 +93,14 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
         driver.connect(&url).await?;
         driver.run_all().await
     })?;
+
+    // A skipped check found nothing because it did not look. The reporters carry
+    // only findings (a `skipped` list in JSON or a note-level SARIF result would
+    // change their shape for every consumer), so the note goes to stderr, which
+    // never carries the report.
+    for note in skipped_notes(driver.skipped_checks()) {
+        eprintln!("scythe-inspect: note: {note}");
+    }
 
     let mut findings = findings;
     if let Some(floor) = severity_floor {
@@ -136,7 +146,7 @@ pub(crate) fn build_registry(
         }
 
         if !cfg.severity_overrides.is_empty() {
-            registry.apply_severity_overrides(&cfg.severity_overrides);
+            registry.apply_severity_overrides(&cfg.severity_overrides)?;
         }
     }
 
@@ -145,13 +155,19 @@ pub(crate) fn build_registry(
 }
 
 /// Build and configure the right driver for `engine`, wiring in the
-/// suppression engine and api_schemas from config.
+/// suppression engine and the check settings (`api_schemas`, thresholds,
+/// `[inspect.plpgsql_check]`) from config.
+///
+/// # Errors
+///
+/// [`InspectError::CanonicalMatcherList`] if the default settings cannot be
+/// loaded (a defect of the build, not of the config).
 pub(crate) fn build_driver_with_config(
     engine: &str,
     registry: CheckRegistry,
     inspect_config: &Option<InspectConfig>,
-) -> Box<dyn DbDriver> {
-    match engine {
+) -> Result<Box<dyn DbDriver>, InspectError> {
+    Ok(match engine {
         "postgres" | "postgresql" => {
             let mut driver = PostgresDriver::with_registry(registry);
 
@@ -159,9 +175,7 @@ pub(crate) fn build_driver_with_config(
                 if !cfg.suppression.is_empty() {
                     driver.set_suppression(SuppressionEngine::new(cfg.suppression.clone()));
                 }
-                if !cfg.api_schemas.is_empty() {
-                    driver.set_api_schemas(cfg.api_schemas.clone());
-                }
+                driver.set_settings(InspectSettings::try_from(cfg)?);
             }
 
             Box::new(driver)
@@ -190,7 +204,7 @@ pub(crate) fn build_driver_with_config(
         // unsupported-engine notice. `UnsupportedDriver` carries the engine
         // that was actually requested.
         other => Box::new(UnsupportedDriver::new(other)),
-    }
+    })
 }
 
 /// Resolve engine from explicit `--dialect`, else from URL scheme, else
@@ -209,7 +223,7 @@ pub(crate) fn build_driver_with_config(
 /// reaches `build_driver_with_config`'s fallback today, but connecting with
 /// it fails loudly at the driver, which is not the same silent-success
 /// failure mode `--dialect` has for the no-connection `--list-checks` path.
-fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, String> {
+pub(crate) fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, String> {
     const KNOWN_ENGINES: &[&str] = &["postgres", "postgresql", "mysql", "mariadb"];
 
     if let Some(d) = dialect {
@@ -223,16 +237,41 @@ fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, St
             )),
         };
     }
-    if let Some(u) = url
-        && let Some(scheme) = u.split("://").next()
+    match url {
+        Some(u) => engine_from_url(u),
+        None => Ok("postgres".to_string()),
+    }
+}
+
+/// The engine a database URL names. Only the scheme is ever read or reported: the
+/// rest of the string holds the password.
+///
+/// A libpq key/value string (`host=db dbname=shop`) has no scheme and is PostgreSQL,
+/// the only engine here whose driver reads one; it must name only libpq keywords, so
+/// another driver's string (`server=db;database=shop`) is not mistaken for one.
+/// Anything else without a `scheme://` prefix cannot be told apart, so it is refused
+/// without echoing it.
+fn engine_from_url(url: &str) -> Result<String, String> {
+    if let Some((scheme, _)) = url.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        return Ok(match scheme {
+        return Ok(match scheme.to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" => "postgres".to_string(),
             "mysql" | "mariadb" => "mysql".to_string(),
             other => other.to_string(),
         });
     }
-    Ok("postgres".to_string())
+    if scythe_inspect::postgres::is_libpq_key_value_string(url) {
+        return Ok("postgres".to_string());
+    }
+    Err(
+        "cannot determine the database engine from the database URL: it has no `scheme://` prefix \
+         and is not a libpq `key=value` connection string; use a `postgres://` or `mysql://` URL or pass --dialect"
+            .to_string(),
+    )
 }
 
 /// Resolve the database URL with the full precedence chain:
@@ -248,6 +287,33 @@ pub(crate) fn resolve_url(
         std::env::var("SCYTHE_DATABASE_URL").ok().as_deref(),
         config_url,
     )
+}
+
+/// [`resolve_url`] for PostgreSQL, with the libpq environment variables
+/// (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`,
+/// `PGSSLROOTCERT`, `PGCONNECT_TIMEOUT`) as the last fallback: they apply only when `PGHOST` or
+/// `PGDATABASE` is set and no other source gave a URL.
+pub(crate) fn resolve_postgres_url(
+    positional: Option<&str>,
+    config_url: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    resolve_postgres_url_with(positional, config_url, |name| std::env::var(name).ok())
+}
+
+/// [`resolve_postgres_url`] reading variables through `env`, so tests inject
+/// values without racing on `std::env::set_var`.
+fn resolve_postgres_url_with(
+    positional: Option<&str>,
+    config_url: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    resolve_url_inner(
+        positional,
+        env("DATABASE_URL").as_deref(),
+        env("SCYTHE_DATABASE_URL").as_deref(),
+        config_url,
+    )
+    .or_else(|missing| scythe_inspect::postgres::libpq_env_connection_string(&env).ok_or(missing))
 }
 
 /// Pure-function precedence resolver — separated so tests can inject env
@@ -410,6 +476,65 @@ mod tests {
     }
 
     #[test]
+    fn resolve_engine_never_echoes_a_connection_string_without_a_scheme() {
+        for url in ["app:s3cret@db/shop", "db.example.com:5432/shop?password=s3cret"] {
+            let err = resolve_engine(None, Some(url)).unwrap_err();
+            assert!(!err.contains("s3cret"), "{err}");
+            assert!(!err.contains("db"), "{err}");
+            assert!(err.contains("cannot determine the database engine"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_engine_never_echoes_a_scheme_that_holds_a_password() {
+        let err = resolve_engine(None, Some("user:s3cret@host://x")).unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn resolve_engine_treats_a_libpq_key_value_string_as_postgres() {
+        for url in [
+            "host=db.example.com dbname=shop user=app password=s3cret",
+            "host = db.example.com  dbname = shop",
+            "dbname=shop password='s3c;ret'",
+            "service=shop",
+        ] {
+            assert_eq!(resolve_engine(None, Some(url)).unwrap(), "postgres", "{url}");
+        }
+    }
+
+    #[test]
+    fn resolve_engine_refuses_a_key_value_string_that_libpq_would_not_read() {
+        for url in [
+            "server=db;database=s3cret;uid=app",
+            "host=db;dbname=s3cret",
+            "Host=db Database=shop Password=s3cret",
+            "hots=db dbname=shop password=s3cret",
+            "data_source=db password=s3cret",
+            "host=db password='s3cret",
+        ] {
+            let err = resolve_engine(None, Some(url)).unwrap_err();
+            assert!(err.contains("cannot determine the database engine"), "{url}: {err}");
+            assert!(!err.contains("s3cret"), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn resolve_engine_names_an_unsupported_scheme_only() {
+        assert_eq!(resolve_engine(None, Some("sqlite://u:pw@h/db")).unwrap(), "sqlite");
+    }
+
+    #[test]
+    fn resolve_engine_follows_the_url_from_every_source() {
+        let from_env = resolve_url_inner(None, Some("mysql://u@h/db"), None, None).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_env)).unwrap(), "mysql");
+        let from_scythe_env = resolve_url_inner(None, None, Some("mariadb://u@h/db"), None).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_scythe_env)).unwrap(), "mysql");
+        let from_config = resolve_url_inner(None, None, None, Some("mysql://u@h/db")).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_config)).unwrap(), "mysql");
+    }
+
+    #[test]
     fn resolve_engine_defaults_to_postgres() {
         assert_eq!(resolve_engine(None, None).unwrap(), "postgres");
     }
@@ -433,6 +558,52 @@ mod tests {
         let err = resolve_engine(Some("klingon"), None).unwrap_err();
         assert!(err.contains("klingon"));
         assert!(err.contains("postgres"));
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: std::collections::HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn resolve_postgres_url_builds_the_url_from_libpq_variables_as_the_last_fallback() {
+        let url = resolve_postgres_url_with(
+            None,
+            None,
+            env_of(&[
+                ("PGHOST", "db.example.com"),
+                ("PGDATABASE", "shop"),
+                ("PGPASSWORD", "p@ss"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(url, "host='db.example.com' password='p@ss' dbname='shop'");
+    }
+
+    #[test]
+    fn resolve_postgres_url_prefers_every_url_source_over_libpq_variables() {
+        let pg = [("PGHOST", "pg-host"), ("PGDATABASE", "pg-db")];
+        let with_env = |extra: &[(&str, &str)]| env_of(&[&pg[..], extra].concat());
+
+        let positional = resolve_postgres_url_with(Some("postgres://positional/db"), None, with_env(&[])).unwrap();
+        let database_url =
+            resolve_postgres_url_with(None, None, with_env(&[("DATABASE_URL", "postgres://env/db")])).unwrap();
+        let scythe_url =
+            resolve_postgres_url_with(None, None, with_env(&[("SCYTHE_DATABASE_URL", "postgres://scythe/db")]))
+                .unwrap();
+        let config = resolve_postgres_url_with(None, Some("postgres://config/db"), with_env(&[])).unwrap();
+
+        assert_eq!(positional, "postgres://positional/db");
+        assert_eq!(database_url, "postgres://env/db");
+        assert_eq!(scythe_url, "postgres://scythe/db");
+        assert_eq!(config, "postgres://config/db");
+    }
+
+    #[test]
+    fn resolve_postgres_url_reports_a_missing_url_when_no_libpq_variable_names_a_target() {
+        let err = resolve_postgres_url_with(None, None, env_of(&[("PGUSER", "scythe")])).unwrap_err();
+        assert!(err.to_string().contains("no database URL provided"), "{err}");
     }
 
     #[test]
@@ -581,11 +752,11 @@ mod tests {
     #[test]
     fn build_driver_with_config_dispatches_by_engine() {
         let registry = CheckRegistry::canonical();
-        let pg = build_driver_with_config("postgres", registry, &None);
+        let pg = build_driver_with_config("postgres", registry, &None).expect("driver builds");
         assert_eq!(pg.engine(), "postgres");
 
         let registry2 = CheckRegistry::canonical();
-        let pg2 = build_driver_with_config("postgresql", registry2, &None);
+        let pg2 = build_driver_with_config("postgresql", registry2, &None).expect("driver builds");
         assert_eq!(pg2.engine(), "postgres");
 
         // ~keep `engine()` alone cannot tell a real driver from
@@ -594,7 +765,7 @@ mod tests {
         // all. A non-empty catalog is what actually distinguishes them:
         // `UnsupportedDriver::checks` returns `&[]` by definition.
         let registry3 = CheckRegistry::canonical();
-        let my = build_driver_with_config("mysql", registry3, &None);
+        let my = build_driver_with_config("mysql", registry3, &None).expect("driver builds");
         assert_eq!(my.engine(), "mysql");
         assert!(
             !my.checks().is_empty(),
@@ -603,7 +774,7 @@ mod tests {
         );
 
         let registry4 = CheckRegistry::canonical();
-        let maria = build_driver_with_config("mariadb", registry4, &None);
+        let maria = build_driver_with_config("mariadb", registry4, &None).expect("driver builds");
         assert_eq!(maria.engine(), "mysql");
         assert!(
             !maria.checks().is_empty(),
@@ -613,7 +784,7 @@ mod tests {
         // The other direction: an engine with no driver must still land on
         // `UnsupportedDriver`, or the check above proves nothing.
         let registry5 = CheckRegistry::canonical();
-        let sqlite = build_driver_with_config("sqlite", registry5, &None);
+        let sqlite = build_driver_with_config("sqlite", registry5, &None).expect("driver builds");
         assert_eq!(sqlite.engine(), "sqlite");
         assert!(
             sqlite.checks().is_empty(),

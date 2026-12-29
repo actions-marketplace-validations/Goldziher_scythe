@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=csharp-mysqlconnector engine=mariadb schema=sch2:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=csharp-mysqlconnector engine=mariadb schema=sch3:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325
 #nullable enable
 
 using MySqlConnector;
@@ -141,7 +141,7 @@ public static async Task<CreateUserRow> CreateUser(MySqlConnection conn, string 
     );
 }
 
-public static async Task UpdateUserEmail(MySqlConnection conn, string email, string id) {
+public static async Task UpdateUserEmail(MySqlConnection conn, string? email, string id) {
     await using var cmd = new MySqlCommand(@"UPDATE users SET email = @p1 WHERE id = @p2", conn);
     cmd.Parameters.AddWithValue("@p1", email);
     cmd.Parameters.AddWithValue("@p2", id);

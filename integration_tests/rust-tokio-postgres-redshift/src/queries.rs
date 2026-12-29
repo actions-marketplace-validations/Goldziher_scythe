@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=rust-tokio-postgres engine=redshift schema=sch2:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=rust-tokio-postgres engine=redshift schema=sch3:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
 #![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]
 
 #[derive(Debug, Clone)]
@@ -215,7 +215,7 @@ RETURNING id, name, email, status, created_at"#,
 
 pub async fn update_user_email(
     client: &(impl tokio_postgres::GenericClient + Sync),
-    email: &str,
+    email: Option<&str>,
     id: i32,
 ) -> Result<(), tokio_postgres::Error> {
     client

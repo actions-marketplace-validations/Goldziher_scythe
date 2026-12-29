@@ -1,12 +1,29 @@
+use std::borrow::Cow;
+
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
-    self, BinaryOperator, Expr, GroupByExpr, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
+    self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, SelectItem,
+    SetExpr, Statement, TableFactor, UnaryOperator, Value,
 };
 
-use crate::dialect::SqlDialect;
+use crate::catalog::Catalog;
+use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
+use crate::parser::QueryCommand;
 
+use super::scope::is_definition_list;
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
+
+/// Whether the catalog describes PostgreSQL itself. The PostgreSQL dialect is
+/// shared by engines that lack its input functions and system columns
+/// (DuckDB, Redshift) or differ from them (CockroachDB), so the checks that
+/// reproduce PostgreSQL's behaviour gate on this rather than on the dialect.
+pub(super) fn is_real_postgresql(catalog: &Catalog) -> bool {
+    catalog.dialect() == SqlDialect::PostgreSQL
+        && catalog
+            .engine()
+            .is_none_or(|engine| is_postgresql_engine(engine) && !matches!(engine, "cockroachdb" | "crdb"))
+}
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -90,6 +107,16 @@ fn find_marker_payload<'a>(neutral_type: &'a str, marker: &str) -> Option<&'a st
     Some(&neutral_type[start..end])
 }
 
+/// The error for a column reference that resolved to nothing or to several
+/// columns (`AMBIGUOUS_COLUMN` / `UNKNOWN_COLUMN`), or `None` when
+/// `neutral_type` carries neither marker.
+pub(super) fn column_resolution_error(neutral_type: &str) -> Option<ScytheError> {
+    if let Some(name) = find_marker_payload(neutral_type, AMBIGUOUS_COLUMN_MARKER) {
+        return Some(ScytheError::ambiguous_column(name));
+    }
+    find_marker_payload(neutral_type, UNKNOWN_COLUMN_MARKER).map(ScytheError::unknown_column)
+}
+
 /// Translate an internal resolution marker embedded in a column's neutral
 /// type back into the user-facing error it stands for, or `None` when the
 /// type resolved normally. `column_name` is the already-known output column
@@ -98,11 +125,8 @@ fn find_marker_payload<'a>(neutral_type: &'a str, marker: &str) -> Option<&'a st
 /// column reference) the function/construct they describe does not carry one
 /// naturally at the point the marker is produced.
 pub(super) fn unresolved_type_error(neutral_type: &str, subject: &str, column_name: &str) -> Option<ScytheError> {
-    if let Some(name) = find_marker_payload(neutral_type, AMBIGUOUS_COLUMN_MARKER) {
-        return Some(ScytheError::ambiguous_column(name));
-    }
-    if let Some(name) = find_marker_payload(neutral_type, UNKNOWN_COLUMN_MARKER) {
-        return Some(ScytheError::unknown_column(name));
+    if let Some(error) = column_resolution_error(neutral_type) {
+        return Some(error);
     }
     if let Some(name) = find_marker_payload(neutral_type, UNKNOWN_FUNCTION_MARKER) {
         return Some(ScytheError::unknown_function(name));
@@ -130,6 +154,41 @@ pub(super) fn unresolved_type_error(neutral_type: &str, subject: &str, column_na
         return Some(ScytheError::unresolved_expression_type(subject, column_name));
     }
     None
+}
+
+/// The neutral type of a PostgreSQL `void` result (`pg_advisory_lock`, a user
+/// function declared `RETURNS void`). No backend manifest maps it: it never
+/// reaches codegen, because [`settle_void_columns`] removes or rejects it.
+pub(super) const VOID_NEUTRAL_TYPE: &str = "void";
+
+/// Settle result columns of type `void` against the query's command.
+///
+/// A `void` column has no value, so no row type can carry it. A command that
+/// returns no rows (`:exec`, `:exec_result`, `:exec_rows`, `:batch`) never reads
+/// its columns, so the void ones are dropped and the query generates normally.
+/// A row-returning command (`:one`, `:opt`, `:many`, `:grouped`) fails with an
+/// error that names the column and suggests `:exec`.
+pub(super) fn settle_void_columns(
+    query_name: &str,
+    command: &QueryCommand,
+    columns: &mut Vec<AnalyzedColumn>,
+) -> Result<(), ScytheError> {
+    let returns_rows = matches!(
+        command,
+        QueryCommand::One | QueryCommand::Opt | QueryCommand::Many | QueryCommand::Grouped
+    );
+    if returns_rows {
+        return match columns.iter().find(|col| col.neutral_type == VOID_NEUTRAL_TYPE) {
+            Some(col) => Err(ScytheError::void_result_column(
+                query_name,
+                &col.name,
+                &command.to_string(),
+            )),
+            None => Ok(()),
+        };
+    }
+    columns.retain(|col| col.neutral_type != VOID_NEUTRAL_TYPE);
+    Ok(())
 }
 
 /// Reject a projected column list that still carries an internal resolution
@@ -173,6 +232,34 @@ pub(super) fn reject_unresolved_params(params: &[AnalyzedParam]) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Reject a parameter whose type nothing in the query determined.
+///
+/// An uncast placeholder in a position scythe cannot type used to reach
+/// codegen as `INTERNAL_ERROR: unknown neutral type: unknown`, which reads as
+/// a scythe defect. It is a user-fixable input problem -- PostgreSQL itself
+/// would infer it, scythe cannot -- so it is reported here with the query, the
+/// placeholder and the cast that fixes it (#318).
+pub(super) fn reject_untyped_params(
+    query_name: &str,
+    params: &[AnalyzedParam],
+    positional: bool,
+    dialect: SqlDialect,
+) -> Result<(), ScytheError> {
+    match params
+        .iter()
+        .find(|param| super::unwrap_neutral_containers(&param.neutral_type) == "unknown")
+    {
+        Some(param) => Err(ScytheError::unresolved_param_type(
+            query_name,
+            param.position,
+            &param.name,
+            positional,
+            dialect,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Rename every name that occurs more than once so the whole list is unique,
@@ -228,6 +315,17 @@ pub(super) fn disambiguate_duplicate_names<'a>(names: impl IntoIterator<Item = &
     );
 }
 
+/// `nullable<T>` -> `Some(T)`; any other neutral type -> `None`.
+///
+/// The one place the `nullable<...>` spelling of a NULL-accepting array
+/// element is parsed.
+pub fn strip_nullable(neutral_type: &str) -> Option<&str> {
+    neutral_type
+        .strip_prefix("nullable<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::trim)
+}
+
 pub(super) fn value_is_placeholder(vws: &ast::ValueWithSpan) -> Option<&str> {
     match &vws.value {
         Value::Placeholder(s) => Some(s.as_str()),
@@ -258,6 +356,32 @@ pub(super) fn object_name_to_string(name: &ObjectName) -> String {
         .join(".")
 }
 
+pub(super) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
 pub(super) fn table_factor_name(tf: &TableFactor) -> String {
     match tf {
         TableFactor::Table { name, .. } => object_name_to_string(name).to_lowercase(),
@@ -265,53 +389,90 @@ pub(super) fn table_factor_name(tf: &TableFactor) -> String {
     }
 }
 
-pub(super) fn assignment_target_name(target: &ast::AssignmentTarget) -> String {
-    match target {
-        ast::AssignmentTarget::ColumnName(name) => object_name_to_string(name).to_lowercase(),
-        ast::AssignmentTarget::Tuple(names) => names
-            .first()
-            .map(|n| object_name_to_string(n).to_lowercase())
-            .unwrap_or_default(),
+/// The SQL name an identifier denotes: a quoted identifier keeps its literal
+/// casing, an unquoted one is folded to lowercase. Shared by every path that
+/// turns an AST identifier into a column or parameter name (#296).
+/// Whether a reference and a column name it, under the dialect's case rules.
+/// Both are already folded as the dialect folds an unquoted identifier.
+pub(super) fn names_match(dialect: SqlDialect, name: &str, reference: &str) -> bool {
+    match dialect {
+        SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql => name.eq_ignore_ascii_case(reference),
+        _ => name == reference,
     }
 }
 
-pub(super) fn expr_to_name(expr: &Expr) -> String {
+pub(super) fn quoted_sql_name(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    }
+}
+
+/// Whether a projected expression's SQL name came from a quoted identifier.
+/// Only the final identifier part matters: `t."createdAt"` is quoted even
+/// though the qualifier is not.
+pub(super) fn expr_is_quoted(expr: &Expr) -> bool {
     match expr {
-        Expr::Identifier(ident) => {
-            if ident.quote_style.is_some() {
-                ident.value.clone()
-            } else {
-                ident.value.to_lowercase()
-            }
+        Expr::Identifier(ident) => ident.quote_style.is_some(),
+        Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| ident.quote_style.is_some()),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            expr_is_quoted(inner)
         }
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .map(|i| i.value.to_lowercase())
-            .unwrap_or_else(|| "unknown".to_string()),
-        Expr::Function(func) => object_name_to_string(&func.name).to_lowercase(),
-        Expr::Cast { expr: inner, .. } => expr_to_name(inner),
-        Expr::Nested(inner) => expr_to_name(inner),
-        Expr::UnaryOp { expr: inner, .. } => expr_to_name(inner),
-        Expr::Case { .. } => "case".to_string(),
-        Expr::Subquery(_) => "subquery".to_string(),
-        Expr::Value(vws) => {
-            if let Some(p) = value_is_placeholder(vws)
-                && let Some(pos) = parse_placeholder(p)
-            {
-                return format!("p{}", pos);
-            }
-            "unknown".to_string()
+        _ => false,
+    }
+}
+
+/// The name an expression carries, or `None` when it carries none (a literal,
+/// an operator with no named operand).
+///
+/// Distinguishes "no name" from a column that happens to be called `unknown`,
+/// which [`expr_to_name`]'s sentinel cannot.
+pub(super) fn expr_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) => Some(ident_name(ident)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+        Expr::Function(func) => Some(object_name_to_string(&func.name).to_lowercase()),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => expr_name(inner),
+        Expr::Case { .. } => Some("case".to_string()),
+        Expr::Subquery(_) => Some("subquery".to_string()),
+        Expr::BinaryOp { left, .. } => expr_name(left),
+        Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
+            Some(ast::AccessExpr::Dot(inner)) => expr_name(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ident_name(ident: &ast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    }
+}
+
+/// [`expr_name`], falling back to [`UNNAMED_COLUMN`] for the projected-column
+/// path, which needs a string either way. An unaliased projected placeholder
+/// (`SELECT $1::int`) is named `p<N>` after its position; as a parameter name
+/// that fallback belongs to the parameter, not to [`expr_name`].
+pub(super) fn expr_to_name(expr: &Expr) -> String {
+    projected_placeholder_name(expr)
+        .or_else(|| expr_name(expr))
+        .unwrap_or_else(|| UNNAMED_COLUMN.to_string())
+}
+
+fn projected_placeholder_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(vws) => value_is_placeholder(vws)
+            .and_then(parse_placeholder)
+            .map(|pos| format!("p{pos}")),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            projected_placeholder_name(inner)
         }
-        Expr::BinaryOp { left, .. } => expr_to_name(left),
-        Expr::CompoundFieldAccess { access_chain, .. } => {
-            if let Some(last) = access_chain.last()
-                && let ast::AccessExpr::Dot(inner) = last
-            {
-                return expr_to_name(inner);
-            }
-            "unknown".to_string()
-        }
-        _ => "unknown".to_string(),
+        Expr::BinaryOp { left, .. } => projected_placeholder_name(left),
+        _ => None,
     }
 }
 
@@ -324,7 +485,9 @@ pub(super) fn detect_select_star_source(stmt: &Statement) -> Option<String> {
         if is_star
             && select.from.len() == 1
             && select.from[0].joins.is_empty()
-            && let TableFactor::Table { name, .. } = &select.from[0].relation
+            && let TableFactor::Table { name, args, alias, .. } = &select.from[0].relation
+            // A record function's columns come from this query's own list, so its rows are no shared model.
+            && !(args.is_some() && alias.as_ref().is_some_and(is_definition_list))
         {
             let table_name = object_name_to_string(name).to_lowercase();
             return Some(table_name);
@@ -343,6 +506,14 @@ pub(super) fn parse_placeholder(s: &str) -> Option<i64> {
         return None;
     }
     s.strip_prefix('$')?.parse::<i64>().ok()
+}
+
+/// The error for a placeholder spelling scythe cannot number.
+pub(super) fn unsupported_placeholder_message(placeholder: &str) -> String {
+    format!(
+        "unsupported placeholder \"{placeholder}\": named placeholders are not supported; \
+         use $N (PostgreSQL) or ? (MySQL/SQLite) instead"
+    )
 }
 
 /// Returns `true` when the placeholder string is a MySQL-style `?`.
@@ -372,6 +543,190 @@ pub(super) fn derive_param_name_from_comparison(
         }
     }
     col_name.to_string()
+}
+
+/// The name a placeholder compared with `col_side` takes, or `None` when the
+/// other operand says nothing about it: comparing against a literal
+/// (`$1::text = 'x'`) used to name the parameter `unknown` (#323).
+///
+/// Parentheses and casts around the compared operand are looked through. A
+/// function call names the parameter in one of two ways: an aggregate against a
+/// bound operator takes the bound rule (`count(*) > $1` is `min_count`), and a
+/// function in [`TYPE_PRESERVING_TEXT_FUNCTIONS`] with exactly one column
+/// argument takes that column's name (`lower(email) = $1` and
+/// `$1 = lower(email)` are both `email`), also through nested calls of those
+/// functions (`lower(trim(email))`). Any other function (`length(email)`), and
+/// one with no column argument or several, names nothing.
+pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Option<&BinaryOperator>) -> Option<String> {
+    let col_side = strip_wrappers(col_side);
+    if let Expr::Trim { expr: inner, .. } = col_side {
+        return argument_column_name(inner);
+    }
+    let Expr::Function(func) = col_side else {
+        let col_name = expr_name(col_side)?;
+        return Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op));
+    };
+    let qualified_name = object_name_to_string(&func.name).to_lowercase();
+    let func_name = builtin_function_name(&qualified_name);
+    if is_aggregate_function_name(func_name) {
+        let is_bound = matches!(
+            op,
+            Some(BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq)
+        );
+        return is_bound.then(|| derive_param_name_from_comparison(func_name, col_side, param_side, op));
+    }
+    single_column_argument_name(func)
+}
+
+/// Text functions whose result is the same kind of value as their column
+/// argument, so a placeholder compared with the call stands for that column
+/// (`lower(email) = $1`). A function that changes the type (`length(email)`)
+/// is not listed: the column's name would misname the placeholder.
+const TYPE_PRESERVING_TEXT_FUNCTIONS: [&str; 9] = [
+    "lower", "upper", "trim", "btrim", "ltrim", "rtrim", "unaccent", "lcase", "ucase",
+];
+
+/// The column a [`TYPE_PRESERVING_TEXT_FUNCTIONS`] call takes as its only column
+/// argument, looking through nested calls of those functions, or `None` when it
+/// has none or several.
+fn single_column_argument_name(func: &ast::Function) -> Option<String> {
+    let name = object_name_to_string(&func.name).to_lowercase();
+    if !TYPE_PRESERVING_TEXT_FUNCTIONS.contains(&last_name_part(&name)) {
+        return None;
+    }
+    let ast::FunctionArguments::List(list) = &func.args else {
+        return None;
+    };
+    let mut columns = function_arg_exprs(&list.args)
+        .into_iter()
+        .filter_map(|arg| argument_column_name(&arg));
+    let only = columns.next()?;
+    columns.next().is_none().then_some(only)
+}
+
+/// The column an argument names: the column itself, or the only column of a
+/// nested type-preserving call (`TRIM(x)` parses as its own expression kind, not
+/// as a function call).
+fn argument_column_name(arg: &Expr) -> Option<String> {
+    match strip_wrappers(arg) {
+        Expr::Function(inner) => single_column_argument_name(inner),
+        Expr::Trim { expr: inner, .. } => argument_column_name(inner),
+        other => column_name_of(other),
+    }
+}
+
+/// Strip any number of enclosing parentheses and casts.
+fn strip_wrappers(expr: &Expr) -> &Expr {
+    match strip_nesting(expr) {
+        Expr::Cast { expr: inner, .. } => strip_wrappers(inner),
+        other => other,
+    }
+}
+
+/// Whether `expr` is a placeholder, possibly parenthesized or cast
+/// (`$1`, `($1)`, `$1::int`).
+pub(super) fn is_placeholder_or_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(vws) => value_is_placeholder(vws).is_some(),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) => is_placeholder_or_cast(inner),
+        _ => false,
+    }
+}
+
+/// Functions that can return a value for a NULL argument, on every dialect, so a
+/// NULL placeholder passed to one does not make the call NULL. Every other
+/// function is taken to be strict, so the list is explicit, not exhaustive: a
+/// function that is not named here is assumed to return NULL for a NULL argument.
+///
+/// The `COALESCE` family, the conditionals `if`, `iif` and `decode`, and the array
+/// and JSON builders, which store a NULL element instead of returning NULL.
+const NULL_ABSORBING_FUNCTIONS: [&str; 17] = [
+    "coalesce",
+    "ifnull",
+    "nvl",
+    "nvl2",
+    "isnull",
+    "if",
+    "iif",
+    "decode",
+    "array_append",
+    "array_prepend",
+    "array_cat",
+    "json_build_object",
+    "json_build_array",
+    "jsonb_build_object",
+    "jsonb_build_array",
+    "json_object",
+    "json_array",
+];
+
+/// Functions that skip a NULL argument everywhere except on MySQL and MariaDB,
+/// where they return NULL for one.
+const NULL_SKIPPING_FUNCTIONS: [&str; 4] = ["concat", "format", "greatest", "least"];
+
+/// Whether argument `index` of `function` (lowercase, possibly schema
+/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value on `dialect`.
+/// `NULLIF(a, b)` is NULL when `a` is, so only `b` can; `CONCAT_WS` is NULL for
+/// a NULL separator, so only the values after it can.
+pub(super) fn absorbs_null_argument(function: &str, index: usize, dialect: SqlDialect) -> bool {
+    match last_name_part(function) {
+        "nullif" | "concat_ws" => index > 0,
+        name => {
+            NULL_ABSORBING_FUNCTIONS.contains(&name)
+                || (dialect != SqlDialect::MySQL && NULL_SKIPPING_FUNCTIONS.contains(&name))
+        }
+    }
+}
+
+/// The last identifier of a dotted function name.
+fn last_name_part(function: &str) -> &str {
+    function.rsplit('.').next().unwrap_or(function)
+}
+
+/// Whether `op` can return a value for a NULL operand: `NULL OR true` is true
+/// and `NULL <=> NULL` is true. Every other binary operator is strict.
+pub(super) fn absorbs_null_operand(op: &ast::BinaryOperator) -> bool {
+    matches!(
+        op,
+        ast::BinaryOperator::And | ast::BinaryOperator::Or | ast::BinaryOperator::Spaceship
+    )
+}
+
+/// The elements of a row constructor, in either spelling: the tuple
+/// `(a, b)` and the explicit `ROW(a, b)`, which parses as a function call.
+/// `None` for any other expression, ordinary functions included.
+pub(super) fn row_elements(expr: &Expr) -> Option<Cow<'_, [Expr]>> {
+    match expr {
+        Expr::Tuple(items) => Some(Cow::Borrowed(items)),
+        Expr::Function(func) if object_name_to_string(&func.name).eq_ignore_ascii_case("row") => match &func.args {
+            ast::FunctionArguments::List(list) => Some(Cow::Owned(function_arg_exprs(&list.args))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The column an operand names, looking through parentheses and casts, or
+/// `None` for anything else (a literal, a function call, an operator).
+pub(super) fn column_name_of(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => expr_name(expr),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_name_of(inner),
+        _ => None,
+    }
+}
+
+/// Whether `expr`, inside any parentheses, is a placeholder and nothing else.
+pub(super) fn is_bare_placeholder(expr: &Expr) -> bool {
+    matches!(strip_nesting(expr), Expr::Value(value) if value_is_placeholder(value).is_some())
+}
+
+/// Strip any number of enclosing parentheses.
+pub(super) fn strip_nesting(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => strip_nesting(inner),
+        other => other,
+    }
 }
 
 /// Check if a CASE WHEN condition guards the result from being null.
@@ -555,6 +910,57 @@ pub(super) fn avg_result_type(neutral: &str) -> String {
     }
 }
 
+/// Whether `expr` is a literal, possibly parenthesized or signed (`-1`,
+/// `+1.5`): the parser reads a sign as a unary operator over the number.
+pub(super) fn is_literal_operand(expr: &Expr) -> bool {
+    match strip_nesting(expr) {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: signed,
+        } => matches!(
+            strip_nesting(signed),
+            Expr::Value(vws) if matches!(vws.value, Value::Number(..))
+        ),
+        other => is_literal(other),
+    }
+}
+
+/// The literal that is the only typed operand of a `COALESCE` argument list:
+/// every argument besides the placeholders and `NULL`, which carry no type, is
+/// a literal, and at least one is. A placeholder in such a call is typed by
+/// that literal alone.
+pub(super) fn coalesce_literal(args: &[Expr]) -> Option<&Expr> {
+    let mut typed = args.iter().filter(|arg| {
+        !matches!(
+            strip_nesting(arg),
+            Expr::Value(vws) if value_is_placeholder(vws).is_some() || value_is_null(vws)
+        )
+    });
+    let first = typed.next()?;
+    (is_literal_operand(first) && typed.all(is_literal_operand)).then_some(first)
+}
+
+/// Whether `ti` carries a real type, not the `unknown` or `__marker__` placeholders.
+pub(super) fn has_known_type(ti: &TypeInfo) -> bool {
+    ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__")
+}
+
+/// The text of `expr` when it is a bare quoted literal.
+///
+/// Such a literal is `unknown`-typed in PostgreSQL: it adopts the type of the
+/// other operand it meets. A cast (`'1'::text`) is a typed expression and is
+/// not matched.
+pub(super) fn untyped_string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(vws) => match &vws.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        Expr::Nested(inner) => untyped_string_literal(inner),
+        _ => None,
+    }
+}
+
 pub(super) fn is_comparable_types(a: &str, b: &str) -> bool {
     let numeric = ["int16", "int32", "int64", "float32", "float64", "decimal"];
     if numeric.contains(&a) && numeric.contains(&b) {
@@ -576,7 +982,7 @@ pub(super) fn is_comparable_types(a: &str, b: &str) -> bool {
     false
 }
 
-pub(super) fn neutral_to_sql_label(neutral: &str) -> &str {
+pub fn neutral_to_sql_label(neutral: &str) -> &str {
     match neutral {
         "int16" => "smallint",
         "int32" => "integer",
@@ -599,6 +1005,12 @@ pub(super) fn neutral_to_sql_label(neutral: &str) -> &str {
     }
 }
 
+/// The name of a built-in function without its `pg_catalog.` qualifier, which names the same
+/// function (`pg_catalog.count` is `count`). Any other qualifier is kept: it names a user function.
+pub(super) fn builtin_function_name(name: &str) -> &str {
+    name.strip_prefix("pg_catalog.").unwrap_or(name)
+}
+
 /// The aggregate function names `infer_function_type` (in `expressions.rs`)
 /// assigns dedicated nullability rules to. `COUNT` never returns NULL (it
 /// yields `0` over an empty set); every other name here is already given
@@ -607,7 +1019,7 @@ pub(super) fn neutral_to_sql_label(neutral: &str) -> &str {
 /// `SUM`/`AVG`/`MIN`/`MAX`/... of zero rows is NULL).
 pub(super) fn is_aggregate_function_name(name: &str) -> bool {
     matches!(
-        name,
+        builtin_function_name(name),
         "count"
             | "sum"
             | "avg"
@@ -622,6 +1034,17 @@ pub(super) fn is_aggregate_function_name(name: &str) -> bool {
             | "jsonb_agg"
             | "json_object_agg"
             | "jsonb_object_agg"
+    )
+}
+
+/// Whether `expr` is the literal `false`, possibly parenthesized.
+pub(super) fn is_false_literal(expr: &Expr) -> bool {
+    matches!(
+        unwrap_nested(expr),
+        Expr::Value(ast::ValueWithSpan {
+            value: Value::Boolean(false),
+            ..
+        })
     )
 }
 
@@ -884,6 +1307,10 @@ pub(super) fn function_arg_exprs(args: &[ast::FunctionArg]) -> Vec<Expr> {
             | ast::FunctionArg::Named {
                 arg: ast::FunctionArgExpr::Expr(e),
                 ..
+            }
+            | ast::FunctionArg::ExprNamed {
+                arg: ast::FunctionArgExpr::Expr(e),
+                ..
             } => Some(e.clone()),
             _ => None,
         })
@@ -899,30 +1326,30 @@ mod tests {
 
     fn single_source_scope() -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("bio", "string", true)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("bio", "string", true)],
+                false,
+            )],
         }
     }
 
     fn two_source_scope() -> Scope {
         Scope {
             sources: vec![
-                ScopeSource {
-                    alias: "u".to_string(),
-                    table_name: "users".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
-                ScopeSource {
-                    alias: "o".to_string(),
-                    table_name: "orders".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
+                ScopeSource::new(
+                    "u",
+                    "users",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
+                ScopeSource::new(
+                    "o",
+                    "orders",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
             ],
         }
     }

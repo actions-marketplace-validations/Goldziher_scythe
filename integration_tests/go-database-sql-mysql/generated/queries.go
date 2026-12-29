@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=go-database-sql engine=mysql schema=sch2:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=go-database-sql engine=mysql schema=sch3:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
 package queries
 
 import (
@@ -137,7 +137,7 @@ func GetLastInsertUser(ctx context.Context, db *sql.DB) (GetLastInsertUserRow, e
 	return r, err
 }
 
-func UpdateUserEmail(ctx context.Context, db *sql.DB, Email string, Id int32) error {
+func UpdateUserEmail(ctx context.Context, db *sql.DB, Email *string, Id int32) error {
 	_, err := db.ExecContext(ctx, "UPDATE users SET email = ? WHERE id = ?", Email, Id)
 	return err
 }

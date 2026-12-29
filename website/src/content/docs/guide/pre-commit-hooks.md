@@ -15,7 +15,7 @@ Add scythe to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.18.2  # use the latest release tag
+    rev: v0.23.0  # use the latest release tag
     hooks:
       - id: scythe-fmt
       - id: scythe-lint
@@ -40,7 +40,7 @@ Add Scythe's producer catalog to the `[hooks]` configuration in `poly.toml`:
 [[hooks.sources]]
 id = "scythe"
 git = "https://github.com/Goldziher/scythe.git"
-revision = "v0.18.2"
+revision = "v0.20.1"
 hooks = ["scythe-fmt", "scythe-lint", "scythe-audit"]
 ```
 
@@ -62,13 +62,13 @@ Cargo's binary directory.
 Resolve and lock the Git revision, commit the lock file, then install Poly's Git shims:
 
 ```bash
-poly hooks update
-git add poly.toml poly-hooks.lock
+poly lock
+git add poly.toml poly.lock
 poly hooks install
 ```
 
 Normal hook runs use the locked commit and do not move the configured revision. Change `revision`
-and run `poly hooks update` when you intentionally upgrade Scythe. For local catalog development,
+and run `poly lock --upgrade` when you intentionally upgrade Scythe. For local catalog development,
 replace `git` and `revision` with `path = "../scythe"`; local sources reload on each run and do not
 create a lock entry.
 
@@ -104,7 +104,7 @@ Connects to a live Postgres database and runs the `SC-INS*` operational health c
 
 ### scythe-generate
 
-Regenerates code when `.sql` files or `scythe.toml` change. Requires a `scythe.toml` in the repository root. Generated files must be staged and re-committed if they change.
+Regenerates code when `.sql` files or `scythe.toml` change. Requires a `scythe.toml` in the repository root. Generated files must be staged and re-committed if they change. To fail instead of rewriting files (for example in CI or a verify-only hook), run `scythe generate --check`: it writes nothing. When generation otherwise succeeds, it lists each stale or missing file on stderr and exits 2 if any differs; a `--strict` error stops before the comparison, and operational errors exit 1.
 
 ### scythe-check
 
@@ -119,7 +119,7 @@ Override default arguments in your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.18.2
+    rev: v0.23.0
     hooks:
       # Format with a specific SQL dialect
       - id: scythe-fmt

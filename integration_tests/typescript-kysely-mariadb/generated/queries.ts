@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-kysely engine=mariadb schema=sch2:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-kysely engine=mariadb schema=sch3:262bec5a0954c973 queries=q1:2f37bd0f0a685c79 options=opt1:cbf29ce484222325
 import { type QueryExecutorProvider, sql } from "kysely";
 
 
@@ -141,7 +141,7 @@ export async function createUser(
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	db: QueryExecutorProvider,
-	email: string,
+	email: string | null,
 	id: string,
 ): Promise<void> {
 	await sql`UPDATE users SET email = ${email} WHERE id = ${id}`.execute(db);

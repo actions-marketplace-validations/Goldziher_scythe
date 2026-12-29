@@ -20,7 +20,7 @@ test("findBinaryEntry matches by basename when nested in a directory", () => {
 });
 
 test("findBinaryEntry throws listing the archive contents when absent", () => {
-  assert.throws(() => findBinaryEntry(["LICENSE", "README.md"], "scythe"), /LICENSE, README\.md/);
+  assert.throws(() => findBinaryEntry(["LICENSE", "README.md"], "scythe"), /LICENSE, README\.md/u);
 });
 
 test("findBinaryEntry distinguishes scythe from scythe.exe", () => {
@@ -59,15 +59,20 @@ async function makeTarGz(t, files) {
   return Buffer.concat(chunks);
 }
 
-test("extractTarGz publishes the binary complete and already executable", async (t) => {
-  const archive = await makeTarGz(t, { LICENSE: "MIT", scythe: "#!/bin/sh\necho scythe\n" });
-  const dest = path.join(tempDir(t), "0.13.0", "scythe");
+// The mode is POSIX-only; Windows reports no executable bit.
+test(
+  "extractTarGz publishes the binary complete and already executable",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const archive = await makeTarGz(t, { LICENSE: "MIT", scythe: "#!/bin/sh\necho scythe\n" });
+    const dest = path.join(tempDir(t), "0.13.0", "scythe");
 
-  await extractTarGz(archive, "scythe", dest, 0o755);
+    await extractTarGz(archive, "scythe", dest, 0o755);
 
-  assert.equal(fs.readFileSync(dest, "utf8"), "#!/bin/sh\necho scythe\n");
-  assert.equal(fs.statSync(dest).mode & 0o777, 0o755, "the binary must never be published without its mode");
-});
+    assert.equal(fs.readFileSync(dest, "utf8"), "#!/bin/sh\necho scythe\n");
+    assert.equal(fs.statSync(dest).mode & 0o777, 0o755, "the binary must never be published without its mode");
+  },
+);
 
 test("extractTarGz replaces a truncated cache entry and leaves no scratch files", async (t) => {
   const archive = await makeTarGz(t, { scythe: "complete-binary" });
@@ -86,7 +91,7 @@ test("extractTarGz writes nothing when the archive lacks the binary", async (t) 
   const dir = tempDir(t);
   const dest = path.join(dir, "scythe");
 
-  await assert.rejects(() => extractTarGz(archive, "scythe", dest, 0o755), /could not find "scythe"/);
+  await assert.rejects(() => extractTarGz(archive, "scythe", dest, 0o755), /could not find "scythe"/u);
 
   assert.deepEqual(fs.readdirSync(dir), []);
 });

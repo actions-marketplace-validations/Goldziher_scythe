@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=go-database-sql engine=duckdb schema=sch2:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=go-database-sql engine=duckdb schema=sch3:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325
 package queries
 
 import (
@@ -107,8 +107,8 @@ func CreateUser(ctx context.Context, db *sql.DB, Name string, Email *string, Sta
 	return err
 }
 
-func UpdateUserEmail(ctx context.Context, db *sql.DB, Email string, Id int32) error {
-	_, err := db.ExecContext(ctx, "UPDATE users SET email = $1 WHERE id = $2", Email, Id)
+func UpdateUserEmail(ctx context.Context, db *sql.DB, Email *string, Id int32) error {
+	_, err := db.ExecContext(ctx, "UPDATE users SET email = $1 WHERE id = $2", duckdbBindValue(Email), Id)
 	return err
 }
 

@@ -1,0 +1,13 @@
+{
+  "source": "plugin/skills",
+  "skill_count": 1,
+  "files": {
+    "scythe/SKILL.md": "eed13d5145170a3f2d15687a5eb2cb27c700aec0b9dde20e35e2c1d7b4d98e49",
+    "scythe/index.md": "4c6cf6ed36a2334c825ef81f60d27b91a65ed8e31151be7b035afde192494538",
+    "scythe/references/annotations.md": "339374cb337bc3517de844fecfc57fdd414c2ceb887b566694cef7b8c22b1697",
+    "scythe/references/backends.md": "dbb8f6787ce761c1159ad4cc9757f276cbdefef0d12d3a00fcc5065672da6fb0",
+    "scythe/references/cli-reference.md": "ba06d5392551c4c462ff6f4bbaa0dff85f62c73e2398732bd606cabeaa7534bc",
+    "scythe/references/configuration.md": "d7b565696ca3fdcdab427536e17e1cd333f0dc77bc4928eec9b9357c5e79beac",
+    "scythe/references/lint-rules.md": "8809698e0885b625ab4a627a1aa5341ac27498327a48da745756131899d62335"
+  }
+}

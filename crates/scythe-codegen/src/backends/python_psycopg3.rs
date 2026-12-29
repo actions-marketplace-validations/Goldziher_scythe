@@ -10,20 +10,29 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 
 fn psycopg_param_expr(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
+    if list_params::composite_element(&param.neutral_type).is_some() {
+        let values = format!("[None if v is None else v._to_pg_text() for v in {raw}]");
+        if param.nullable {
+            format!("None if {raw} is None else {values}")
+        } else {
+            values
+        }
+    } else if param.neutral_type.starts_with("composite::") {
         format!("None if {raw} is None else {raw}._to_pg_text()")
     } else {
         raw.to_string()
     }
 }
 
+use super::list_params;
 use super::python_common::{
     PythonRowType, generate_grouped_fold_positional, generate_grouped_structs_py, no_rows_exception_def,
-    type_support_imports, write_missing_row_guard,
+    type_support_imports, with_range_import, write_missing_row_guard,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/python-psycopg3.toml");
@@ -372,6 +381,15 @@ impl CodegenBackend for PythonPsycopg3Backend {
         format!("{header}{}", no_rows_exception_def())
     }
 
+    fn file_header_for_results(&self, generated: &[GeneratedCode]) -> String {
+        with_range_import(
+            self.file_header(),
+            generated,
+            "psycopg.types.range",
+            "from psycopg import AsyncConnection  # noqa: F401",
+        )
+    }
+
     fn generate_struct_decl(
         &self,
         struct_name: &str,
@@ -410,7 +428,12 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or
@@ -426,7 +449,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp.field_name.clone()))
             .collect();
-        // %-doubling MUST run before `rewrite_pg_placeholders` emits the `%(name)s`
+        // %-doubling MUST run before `rewrite_placeholders` emits the `%(name)s`
         // placeholders below -- doubling after would corrupt every placeholder into
         // `%%(name)s`, which psycopg reads as a literal percent followed by inert text
         // instead of a binding. At this point `sql_clean` still uses `$N` placeholders
@@ -441,20 +464,25 @@ impl CodegenBackend for PythonPsycopg3Backend {
         } else {
             crate::sql_literal::double_percent_for_percent_paramstyle(&sql_clean)
         };
-        let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(
-            &percent_doubled,
-            |position| {
+        let sql = crate::sql_literal::escape_python_triple_double(
+            &super::rewrite_casted_placeholders(&percent_doubled, self.sql_dialect(), |position| {
                 let field_name = name_map.get(&position).map_or("?", |name| name.as_str());
                 let placeholder = format!("%({field_name})s");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
-            },
-        ));
+            })
+            .0,
+        );
 
         match &analyzed.command {
             QueryCommand::One | QueryCommand::Opt => {
@@ -662,6 +690,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             let _ = writeln!(out);
             for value in &enum_info.values {
                 let variant = enum_variant_name(value, &self.manifest.naming);
+                let value = crate::sql_literal::escape_java_string(value);
                 let _ = writeln!(out, "    {} = \"{}\"", variant, value);
             }
         }
@@ -866,7 +895,12 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or
@@ -882,7 +916,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp.field_name.clone()))
             .collect();
-        // %-doubling MUST run before `rewrite_pg_placeholders` emits the `%(name)s`
+        // %-doubling MUST run before `rewrite_placeholders` emits the `%(name)s`
         // placeholders below -- doubling after would corrupt every placeholder into
         // `%%(name)s`, which psycopg reads as a literal percent followed by inert text
         // instead of a binding. At this point `sql_clean` still uses `$N` placeholders
@@ -897,10 +931,11 @@ impl CodegenBackend for PythonPsycopg3Backend {
         } else {
             crate::sql_literal::double_percent_for_percent_paramstyle(&sql_clean)
         };
-        let sql =
-            crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(&percent_doubled, |n| {
-                format!("%({})s", name_map.get(&n).map_or("?", |s| s.as_str()))
-            }));
+        let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_placeholders(
+            &percent_doubled,
+            self.sql_dialect(),
+            |n| format!("%({})s", name_map.get(&n).map_or("?", |s| s.as_str())),
+        ));
 
         let sig =
             format!("async def {func_name}(conn: AsyncConnection{kw_sep}{param_list}) -> list[{parent_struct_name}]:");

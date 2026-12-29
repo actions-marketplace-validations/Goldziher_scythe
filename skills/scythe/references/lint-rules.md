@@ -1,14 +1,27 @@
+<!--
+AI-RULEZ :: GENERATED FILE — DO NOT EDIT
+Content-Hash: blake3:dbd3585a8f36b3d2410bc8649b72b3a728588c6232342a72ba5d5f93ac136b50
+Source-Hash: blake3:1cc5c40ba474e96b2890e03392499dc001017b900dbb13a7c69029bbaf02b9cc
+Schema-Version: v1
+-->
+
 # Lint Rules Reference
 
-Scythe has 23 built-in lint rules and 35 audit rules (58 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 25 built-in lint rules and 57 audit rules (82 built-in), plus sqruff's 69 style rules via integration. The 57 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 39 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 58. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 82. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
-`SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-58: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
-so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
-configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
+`SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
+has no parse tree for a PostgreSQL maintenance statement such as `REINDEX` or `DROP INDEX CONCURRENTLY`; only the rules that read statement text, SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32, examine it) are also not counted in the 82: they are not produced
+through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
+instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
+`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
+`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
+unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
+`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
+`SC-PARSE02`.
 
 ## Scythe Rules
 
@@ -22,7 +35,8 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature |
+| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`) |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast such as `$1::integer`. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` |
 
 ### Naming (SC-N)
 
@@ -45,7 +59,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source of the query is a bounded CTE or derived table (a `LIMIT` with a row count, `FETCH FIRST`, T-SQL `TOP n`, or an aggregate without `GROUP BY`) |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 
@@ -83,9 +97,9 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
-| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
+| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and is not a fragment library (a file of `-- @fragment` definitions, blank lines and plain comments) -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
 
 ### Schema drift (SC-DRF)
@@ -102,9 +116,16 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF05` | error | Column's DDL type does not match the type the live database reports |
 | `SC-DRF06` | error | Column's DDL nullability does not match the live database |
 | `SC-DRF07` | error | Enum type's DDL value set does not match the live database |
+| `SC-DRF08` | error | Composite declared in the DDL does not exist in the live database |
+| `SC-DRF09` | warn | Composite exists in the live database but is not declared in the DDL |
+| `SC-DRF10` | error | Composite field declared in the DDL does not exist in the live database |
+| `SC-DRF11` | error | Composite field exists in the live database but is not declared in the DDL |
+| `SC-DRF12` | error | Composite field's DDL type does not match the live database |
+| `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
-`SC-DRF02` is the one warning: every migrated database carries a `schema_migrations` or extension
-bookkeeping table the committed DDL never declares.
+`SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
+bookkeeping table the committed DDL never declares. scythe's own `scythe_schema_migrations` table (in any schema) is never reported;
+a history table with another name needs a `[check] ignore_objects` entry.
 
 ## sqruff Rule Categories
 
@@ -151,4 +172,13 @@ provenance = "off"      # skip provenance verification
 drift = "off"           # skip schema drift checking
 ```
 
-Severity values: `"error"` (blocks generation), `"warn"` (reports only), `"off"` (disabled).
+Severity values: `"error"` (fails findings checks), `"warn"` (reports only), `"off"` (disabled).
+
+## Annotation spelling
+
+`SC-PARSE03` warns when an unrecognized annotation resembles a supported annotation.
+The supported annotations include `@fragment`, `@include` and `@variants`, so `-- @inlcude` and
+`-- @varients` get a suggestion instead of being read as custom annotations. The singular or plural of
+those three (`@variant`, `@fragments`, `@includes`) is taken as a custom annotation and not flagged.
+It belongs to the default registry (unlike SC-PARSE01/02), and can be configured
+through `[lint.rules]` or `[lint.categories]`.

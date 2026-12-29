@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=rust-sibyl engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=rust-sibyl engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
 use sibyl::*;
 
 #[derive(Debug, Clone)]
@@ -454,7 +454,7 @@ pub async fn create_user<'a>(
     })
 }
 
-pub async fn update_user_email<'a>(session: &'a Session<'a>, email: &str, id: i64) -> sibyl::Result<()> {
+pub async fn update_user_email<'a>(session: &'a Session<'a>, email: Option<&str>, id: i64) -> sibyl::Result<()> {
     let stmt = session
         .prepare("UPDATE users SET email = :EMAIL WHERE id = :ID")
         .await?;

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=rust-tiberius engine=mssql schema=sch2:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=rust-tiberius engine=mssql schema=sch3:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
 #![allow(dead_code, unused_imports, clippy::all)]
 
 #[derive(Debug, Clone)]
@@ -274,13 +274,16 @@ VALUES (@p1, @p2, @p3, @p4)"#,
 
 pub async fn update_user_email(
     client: &mut tiberius::Client<tokio_util::compat::Compat<tokio::net::TcpStream>>,
-    email: &str,
+    email: Option<&str>,
     id: i32,
 ) -> Result<(), tiberius::error::Error> {
     client
         .execute(
             r#"UPDATE users SET email = @p1 WHERE id = @p2"#,
-            &[&email.to_string() as &dyn tiberius::ToSql, &id as &dyn tiberius::ToSql],
+            &[
+                &email.map(|s| s.to_string()) as &dyn tiberius::ToSql,
+                &id as &dyn tiberius::ToSql,
+            ],
         )
         .await?;
     Ok(())

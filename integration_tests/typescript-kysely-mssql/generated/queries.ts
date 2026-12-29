@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-kysely engine=mssql schema=sch2:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-kysely engine=mssql schema=sch3:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
 import { type QueryExecutorProvider, sql } from "kysely";
 
 
@@ -140,7 +140,7 @@ VALUES (${id}, ${name}, ${email}, ${active})`.execute(db);
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	db: QueryExecutorProvider,
-	email: string,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	await sql`UPDATE users SET email = ${email} WHERE id = ${id}`.execute(db);

@@ -1,6 +1,6 @@
 //! Regression tests for GH #149: `java-jdbc`, `kotlin-jdbc`,
 //! `kotlin-exposed`, and `php-amphp` used to call
-//! `rewrite_pg_placeholders(sql, |_| "?")`, discarding the placeholder
+//! `rewrite_placeholders(sql, |_| "?")`, discarding the placeholder
 //! number `$N` and then binding in *declaration* order
 //! (`params.iter().enumerate()`) instead of the order placeholders actually
 //! appear in the SQL text. Three independent ways that mismatch showed up:
@@ -44,6 +44,7 @@ fn two_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "b".to_string(),
@@ -51,6 +52,7 @@ fn two_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
         q.optional_params = optional_params;
@@ -70,6 +72,7 @@ fn one_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         q.optional_params = optional_params;
     })
@@ -216,7 +219,7 @@ fn java_jdbc_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "java-jdbc",
         &code,
-        "conn.prepareStatement(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\")",
+        "conn.prepareStatement(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\")",
     );
     let marker_count = code.matches('?').count();
     let bind_count = code.matches("ps.set").count();
@@ -239,7 +242,7 @@ fn kotlin_jdbc_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "kotlin-jdbc",
         &code,
-        "prepareStatement(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\")",
+        "prepareStatement(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\")",
     );
     assert_contains(
         "kotlin-jdbc",
@@ -255,7 +258,7 @@ fn kotlin_exposed_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "kotlin-exposed",
         &code,
-        "exec(\"UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)\", listOf<Pair<IColumnType<*>, Any?>>(TextColumnType() to name, TextColumnType() to name))",
+        "exec(\"UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)\", listOf<Pair<IColumnType<*>, Any?>>(TextColumnType() to name, TextColumnType() to name))",
     );
 }
 
@@ -266,6 +269,6 @@ fn php_amphp_optional_param_produces_matching_marker_and_bind_counts() {
     assert_contains(
         "php-amphp",
         &code,
-        "$pool->prepare('UPDATE t SET touched = true WHERE (? IS NULL OR name = ?)')->execute([$name, $name]);",
+        "$pool->prepare('UPDATE t SET touched = true WHERE (?::text IS NULL OR name = ?)')->execute([$name, $name]);",
     );
 }

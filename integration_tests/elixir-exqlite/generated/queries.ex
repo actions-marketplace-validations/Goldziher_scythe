@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=elixir-exqlite engine=sqlite schema=sch2:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.23.0 backend=elixir-exqlite engine=sqlite schema=sch3:588fb635332179bc queries=q1:f7199f36438b6396 options=opt1:cbf29ce484222325
 defmodule GetOrdersByUserRow do
   @moduledoc "Row type for GetOrdersByUser queries."
 
@@ -238,7 +238,7 @@ def create_user(conn, name, email, status) do
   end
 end
 
-@spec update_user_email(Exqlite.Sqlite3.db(), String.t(), integer()) :: :ok | {:error, term()}
+@spec update_user_email(Exqlite.Sqlite3.db(), String.t() | nil, integer()) :: :ok | {:error, term()}
 def update_user_email(conn, email, id) do
   sql = "UPDATE users SET email = ? WHERE id = ?"
   with {:ok, stmt} <- Exqlite.Sqlite3.prepare(conn, sql) do

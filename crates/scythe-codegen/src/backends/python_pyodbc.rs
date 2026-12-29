@@ -60,6 +60,10 @@ impl CodegenBackend for PythonPyodbcBackend {
         &["mssql"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn apply_options(&mut self, options: &HashMap<String, String>) -> Result<(), ScytheError> {
         reject_unknown_options(&["row_type"], options)?;
 
@@ -133,8 +137,14 @@ impl CodegenBackend for PythonPyodbcBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql = super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = super::rewrite_placeholders(
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |_| "?".to_string(),
         );
 
@@ -359,8 +369,14 @@ impl CodegenBackend for PythonPyodbcBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql = super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = super::rewrite_placeholders(
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
             |_| "?".to_string(),
         );
 

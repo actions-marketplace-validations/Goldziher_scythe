@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.1.20"
+    kotlin("jvm") version "2.5.0"
     application
 }
 
@@ -11,13 +11,13 @@ repositories {
 }
 
 dependencies {
-    implementation("org.postgresql:postgresql:42.7.12")
-    implementation("org.jetbrains.exposed:exposed-core:0.61.0")
-    implementation("org.jetbrains.exposed:exposed-jdbc:0.61.0")
-    implementation("org.jetbrains.exposed:exposed-dao:0.61.0")
+    implementation("org.postgresql:postgresql:42.7.15")
+    implementation("org.jetbrains.exposed:exposed-core:1.6.2")
+    implementation("org.jetbrains.exposed:exposed-jdbc:1.6.2")
+    implementation("org.jetbrains.exposed:exposed-dao:1.6.2")
     // exposed-java-time supplies the Java*ColumnType classes the generated
     // queries.kt imports for date/time columns; exposed-core alone does not.
-    implementation("org.jetbrains.exposed:exposed-java-time:0.61.0")
+    implementation("org.jetbrains.exposed:exposed-java-time:1.6.2")
 }
 
 application {

@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=ruby-pg engine=redshift schema=sch2:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.23.0 backend=ruby-pg engine=redshift schema=sch3:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
 module Queries
   class CreateOrderRow
     attr_reader id: Integer
@@ -61,7 +61,7 @@ module Queries
 
   def self.create_user: (PG::Connection, String, String?, String) -> CreateUserRow
 
-  def self.update_user_email: (PG::Connection, String, Integer) -> void
+  def self.update_user_email: (PG::Connection, String?, Integer) -> void
 
   def self.delete_user: (PG::Connection, Integer) -> void
 

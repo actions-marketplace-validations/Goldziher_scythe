@@ -170,7 +170,7 @@ message = "{op} {target} inside application SQL — privilege escalation risk; r
 matcher = "session_mutation"
 
 [rule.matcher_args]
-kinds = ["set_role", "set_session_authorization", "reset_role"]
+kinds = ["set_role", "set_session_authorization", "reset_role", "reset_session_authorization"]
 
 # objects. SC-SEC10 owns the escalating SECURITY DEFINER case at `error`;
 [[rule]]
@@ -183,6 +183,28 @@ cwe = ["CWE-426"]
 description = "CREATE FUNCTION without an explicit SET search_path leaves identifier resolution to the caller's session — schema-shadowing risk (CWE-426)"
 message = "function `{function_name}` has no SET search_path — pin it (e.g. `SET search_path = pg_catalog, public`) so unqualified identifiers can't be shadowed by a caller-controlled schema"
 matcher = "function_search_path_mutable"
+
+[[rule]]
+id = "SC-SEC13"
+name = "plpgsql-dynamic-sql-injection"
+category = "security"
+severity = "error"
+dialects = ["postgres"]
+cwe = ["CWE-89"]
+description = "PL/pgSQL EXECUTE that builds its command string from a function parameter or variable with `||` or `format('%s')` instead of quote_ident/quote_literal, `%I`/`%L` or USING (CWE-89)"
+message = "{msg}"
+matcher = "plpgsql_dynamic_sql"
+
+[[rule]]
+id = "SC-SEC14"
+name = "plpgsql-body-not-inspected"
+category = "security"
+severity = "warn"
+dialects = ["postgres"]
+cwe = ["CWE-89"]
+description = "PL/pgSQL body that the SC-SEC13 lexer cannot read (unterminated string, quoted identifier or comment, or a body that is not a string literal), so its dynamic EXECUTE statements were not checked for SQL injection (CWE-89)"
+message = "{msg}"
+matcher = "plpgsql_body_unreadable"
 
 [[rule]]
 id = "SC-RLS01"

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=kotlin-jdbc engine=mysql schema=sch2:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=kotlin-jdbc engine=mysql schema=sch3:4332a9c33cb39297 queries=q1:f928696deb211f90 options=opt1:cbf29ce484222325
 package generated
 
 import java.math.BigDecimal
@@ -252,7 +252,7 @@ fun getLastInsertUser(conn: Connection): GetLastInsertUserRow {
 
 fun updateUserEmail(
     conn: Connection,
-    email: String,
+    email: String?,
     id: Int,
 ) {
     conn.prepareStatement("UPDATE users SET email = ? WHERE id = ?").use { ps ->

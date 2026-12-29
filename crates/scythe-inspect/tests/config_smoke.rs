@@ -38,7 +38,9 @@ fn severity_override_off_silences_check() {
         .expect("must have [inspect] block");
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&cfg.severity_overrides);
+    registry
+        .apply_severity_overrides(&cfg.severity_overrides)
+        .expect("every override names a known check");
 
     assert!(
         registry.get("SC-INS04").is_none(),
@@ -70,7 +72,9 @@ fn severity_override_warn_to_error_changes_severity() {
         .expect("must have [inspect] block");
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&cfg.severity_overrides);
+    registry
+        .apply_severity_overrides(&cfg.severity_overrides)
+        .expect("every override names a known check");
 
     let spec = registry
         .get("SC-INS01")
@@ -235,7 +239,9 @@ fn multiple_overrides_applied_together() {
     }
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&overrides);
+    registry
+        .apply_severity_overrides(&overrides)
+        .expect("every override names a known check");
 
     assert_eq!(
         registry.get("SC-INS01").map(|s| s.severity),
@@ -247,4 +253,20 @@ fn multiple_overrides_applied_together() {
         registry.get("SC-INS02").is_some(),
         "SC-INS02 (untouched) must still be present"
     );
+}
+
+// A size function returns NULL for a relation dropped since the query began, so
+// a check that calls it again after filtering on it fails as a whole when an
+// index or table is dropped during an inspection.
+#[test]
+fn should_measure_a_relation_only_once_per_check() {
+    let measuring: Vec<(String, usize)> = CheckRegistry::canonical()
+        .for_engine("postgres")
+        .map(|spec| (spec.id.clone(), spec.sql.matches("_size(").count()))
+        .filter(|(_, calls)| *calls > 0)
+        .collect();
+
+    assert!(!measuring.is_empty(), "no check measures a relation");
+    let repeated: Vec<_> = measuring.iter().filter(|(_, calls)| *calls > 1).collect();
+    assert!(repeated.is_empty(), "{repeated:?}");
 }

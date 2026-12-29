@@ -7,6 +7,2050 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-25
+
+### Breaking changes
+
+- Rust API: `AnalyzedParam` has a new `sql_type` field (set `None` in struct literals), and `AnalyzedColumn` has new
+  `inferred_not_null`, `shadows_input` and `origin` fields (`false`, `false`, `Default::default()`).
+  `scythe_codegen::overrides::find_override` returns `Option<Cow<str>>` instead of `Option<&str>`.
+- Input that generated before can now fail: selecting an internal catalog type (`oid`, `reg*`, `xid`, `"char"`,
+  `pg_node_tree`, ...) that the backend cannot decode, or binding one it cannot bind; a missing or ambiguous column
+  anywhere in an expression; an unknown column, a subquery, `ISNULL` or `@optional` in an `ON CONFLICT ... WHERE`
+  predicate; and, on `rust-sqlx`, a non-null override whose alias a reference cannot repeat.
+- `scythe generate --strict` exits 1 on an unknown `[lint.rules]` id, SC-SEC11 reports more statements, and
+  `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open.
+- Generated types change, mostly on MySQL and MariaDB (integer arithmetic, `SUM`, unsigned values, divisions), and
+  for window aggregates, SQLite divisions and PostgreSQL `oid` and `reg*`. Parameter names, optionality, signatures,
+  declaration order and embedded SQL can change too.
+- `rust-sqlx` no longer checks SQLite column types, or MariaDB `RETURNING` rows, at compile time.
+- No Intel macOS (`x86_64-apple-darwin`) binary is published any more: there is no release archive, no
+  `scythe-cli-darwin-x64` npm package and no `macosx_*_x86_64` wheel, the Homebrew formula requires Apple silicon and
+  the GitHub Action fails on Intel macOS runners for 0.23.0 and later. Build from source with `cargo install scythe-cli`.
+
+Regenerate after upgrading; `scythe generate --check` lists the stale files.
+
+### Added
+
+- `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
+  constraints, indexes, types, sequences, views, functions, triggers, policies, row-level-security flags, extensions,
+  owners, comments, column settings, opt-in privileges, the dependencies between them and the objects it cannot
+  describe. It is the groundwork for the desired-state plan of #414.
+- `scythe_inspect::compare_with_schema_files` runs the schema files in a throwaway shadow database and returns how the
+  live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
+  database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
+  unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
+  renamed. Definitions that only the server's deparser tells apart count as equal. Only what differs is reported: a
+  dependent that a replacement would take along is not listed as created again. Schema files are trusted input.
+- `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
+  classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
+  Changes it cannot make are reported as unsupported and leave the plan without steps, a revoke of a grant another
+  role made and a drop that would take partitions of unselected schemas among them. Column type conversions that read
+  `TimeZone`, `DateStyle` or `IntervalStyle`, and new columns whose default calls a function or is a value such as
+  `CURRENT_DATE`, run under the database's settings.
+- `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
+  `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
+  checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
+  `--allow-security` gates. A revoke the connecting role could not carry out refuses the plan. The plan file is
+  trusted input. Migration history tables are not dropped:
+  `scythe_schema_migrations`, and those named with `--history-table`. Exit codes: 0 done or no changes, 1 error, 2 changes
+  pending, an object that cannot be planned or a refused plan.
+- `[plan]` in `scythe.toml` sets the `schemas`, `grants`, `ownership` and `history_tables` of `scythe plan`.
+  `scythe plan --format github` adds GitHub Actions annotations for flagged steps and unplannable objects, and the
+  plan and apply guide has a CI gate workflow.
+- `scythe plan --ignore-object <GLOB>` and `[plan] ignore_objects` leave alone objects only the database has, such as
+  partitions created at run time. A change that would have to drop one of them cannot be planned.
+- PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
+  the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
+  `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
+  schema declares still win. DuckDB and Redshift are unaffected (#418).
+- `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
+  (`oid`, `reg*`, `xid`, `xid8`, `cid`, `tid`, an array of one of these, `"char"`, `"char"[]`, `pg_node_tree`,
+  `aclitem[]`, `oidvector`, `int2vector`) is an error that names the cast to add, unless the backend decodes it.
+  The value keeps its type through casts to such a type, `coalesce`, `CASE`, scalar subqueries, aggregates, set
+  operations and declared function results.
+- The system columns (`tableoid`, `xmin`, ...) of the built-in system tables resolve.
+- `Catalog::from_ddl_for_engine` and `from_up_ddl_for_engine` set the engine before the schema is replayed.
+- A `$n` parameter that PostgreSQL types (at its first use) as `oid`, `reg*`, `"char"` or an array of one is likewise
+  an error naming the cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system
+  columns, but only where the generated code cannot bind it: every such type for `rust-sqlx` and
+  `rust-tokio-postgres`, `reg*` and `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation`
+  for the Elixir backends.
+
+### Changed
+
+- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
+  `[lint.rules]` names an unknown rule id.
+- MySQL and MariaDB: a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST`, `LEAST` or `UNION` that mixes signed and
+  unsigned integers is `decimal` on MariaDB, and on MySQL `int64`, or `decimal` where one side is
+  `BIGINT UNSIGNED`. `MIN`, `MAX` and choices among unsigned values only stay unsigned, and `DIV` is an integer
+  whatever its operands are (#461).
+- `go-database-sql`, `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `csharp-mysqlconnector`, `php-pdo`
+  and `php-amphp` on MySQL and MariaDB: `UNSIGNED` result columns have types that hold every value (Go `uint16` to
+  `uint64`; Java and Kotlin `int`, `long` and `BigInteger`; C# `ushort`, `uint` and `ulong`; PHP `string` for
+  `BIGINT UNSIGNED`). Field types change. Parameters keep their signed types, except in PHP (#461).
+- `php-pdo` and `php-amphp` on MySQL and MariaDB: parameters compared with or written to a `BIGINT UNSIGNED`, or to
+  an integer-valued `decimal`, are `int|string` instead of `int`, so a value read back as a `string` can be bound
+  again. A `[[sql.type_overrides]]` naming `int64` keeps `int` (#461).
+- `go-database-sql` on MySQL and MariaDB: a `decimal` that only holds integers (`SUM` of integers, or a mix of
+  signed and unsigned ones) is `int64`, not `float64`, which rounded values past 2^53. A value outside `int64` is a
+  scan error. Fields computed from unsigned columns this way are not `uint64` (#461).
+- A parameter compared with such a value is an integer, where it was `decimal`: in Go a `float64` parameter could
+  match, and delete, other rows (#461).
+- `SUM` of a `FLOAT` or `REAL` is `float64` on MySQL, MariaDB, SQLite, DuckDB and SQL Server (#461).
+- A window `SUM`, `AVG`, `MIN` or `MAX` is nullable when its argument is, when it has a `FILTER`, or when its frame
+  can leave out the current row. Over a named window (`OVER w`) it is always nullable (#461).
+- SQLite: `/` and `%` by anything but a non-zero literal are nullable, and `ifnull` and `iif` are known (#461).
+- MySQL and MariaDB: `SUM` of an integer is `decimal`; unsigned arithmetic and bit operators stay unsigned; a `/`,
+  `%`, `DIV` or `MOD` whose divisor is not a non-zero literal is nullable; `IF()` and `IFNULL()` are known; arithmetic
+  on a `BOOLEAN` is an integer.
+- MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
+  returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
+- `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
+  columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
+  columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or
+  two columns of one name, and `INSERT`/`DELETE ... RETURNING` on MariaDB. Every SQLite column is now selected
+  with a type override, so sqlx no longer checks SQLite column types at compile time. MariaDB `RETURNING` rows are
+  read with `sqlx::query`, by position, which is not checked at compile time.
+- A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
+  `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
+  expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and
+  pseudo-columns, variables, lambda parameters, columns of a `FROM` function, and output aliases where the dialect
+  allows them.
+- `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
+  `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
+  expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
+  A MySQL or SQLite reference inside an expression, `HAVING` or SQLite `WHERE`, and a Redshift lateral reference,
+  repeats the aliased expression; where that is not possible generation fails and names the column. Regenerated SQL
+  changes for these queries.
+- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
+- A parameter that a `DO UPDATE` assignment writes unchanged is also named after its column when an earlier `INSERT` expression reads it.
+- A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL, also in a query that returns a row without a match: an ungrouped aggregate, `HAVING` or grouping sets. Affects PostgreSQL `$n` placeholders.
+- A composite type is declared once per file, ahead of the models and rows that use it, also when a `SELECT *` model
+  and another query reach it (#455). Generated files that declare composites change order.
+- A parameter in the index predicate of `INSERT ... ON CONFLICT (columns) WHERE ...` is now part of the
+  generated signature; it was silently omitted while the SQL still referred to it. The predicate is now
+  analyzed, so an unknown column or a subquery in it is an error, as is `@optional` on a parameter used there.
+- SC-SEC11 now reports `RESET SESSION AUTHORIZATION`. A custom rule using the `session_mutation` matcher
+  opts in with the `reset_session_authorization` kind.
+- SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.
+- An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
+  `IS NULL`.
+- The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
+  the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
+  PostgreSQL's system catalog, functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the
+  system columns, and `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
+- `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open and no longer refuses
+  one that committed just before the check. The `PROCESS` privilege is no longer used.
+- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
+
+### Fixed
+
+- `INSERT ... SELECT <expr> ON CONFLICT` without a `FROM` clause is accepted, as PostgreSQL accepts it.
+- MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
+- `rust-sqlx` on MySQL and MariaDB: `MIN`, `MAX` and `COALESCE` of unsigned columns, and nullable `TINYINT` columns,
+  compile (#461).
+- An override naming a column's own neutral type is honoured for `UNSIGNED` columns (#461).
+- MySQL, MariaDB and SQLite: a column the database names in another case (`SELECT Name`, `AS Total`, or `*` over a
+  column declared with capitals) is aliased to the name the generated code reads (#461).
+- A bare `citext` column is cast with the schema of `CREATE EXTENSION citext SCHEMA ...`. PostgreSQL still compares
+  case-sensitively while that schema is off the `search_path`, since it does not find the `citext` operators (#461).
+- TypeScript composite encoders write array fields as array literals and `timestamp` and `date` values in local time,
+  and `typescript-postgres` binds a composite holding other composites as text, so no inner type is cast by name.
+- PostgreSQL composite parameters compared with `=` or `= ANY(...)` are cast to their type, and lists are converted
+  element by element; several drivers failed at runtime before. A composite whose fields are all NULL no longer
+  disables its `@optional` filter.
+- A PostgreSQL `citext` parameter, `@optional` or not, is cast to `citext`, spelled with the schema the column names,
+  so drivers that declare it as `text` no longer compare case-sensitively or insert it as `text`.
+- A `db_type` override matches a schema-qualified database type (`citext` matches `public.citext`) and the elements of
+  an array of one (`citext[]`).
+- Backends that read a row by column name alias the columns the database names differently: unnamed expressions such
+  as `a || b` or MySQL's `COUNT(*)`, and columns that share a name. Reading them failed at runtime before.
+- `ORDER BY` on the server's name of an aliased expression (`"exists"`, `"substring"`) no longer fails.
+- `rust-sqlx` on MySQL and MariaDB: `UNSIGNED` columns and results are `u16`, `u32` and `u64`, and nullable integer
+  literals and arithmetic compile whether the server sends `INT` or `BIGINT`.
+- `rust-sqlx` binds a parameter under the name in its signature (`as_`).
+- `typescript-postgres` casts a composite `@optional` guard once.
+- The migrate runner no longer says a whole file was rolled back when only its open transaction was (MySQL
+  `completion_type=CHAIN`).
+- `rust-sqlx`: unnamed nullable expressions get a column alias, `SELECT *` is followed through nested derived tables
+  and schema-qualified tables, and `ORDER BY` on a column behind an unnamed expression is no longer rewritten.
+- `python-asyncpg` and `python-psycopg3` import the range type they annotate.
+- PHP backends bind a null enum for `@optional`, and JVM backends bind range parameters.
+- `redshift`: `@optional` JSON parameters are no longer cast to `jsonb`.
+- Queries of one table that reach different composite types no longer fail with a duplicate declaration.
+- A column merged by `JOIN ... USING` or `NATURAL` is no longer ambiguous.
+- `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
+- SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint, key column or MySQL `PRIMARY` index of the table or of a partitioned parent was dropped, another table inherits from it, the audited file is a schema or migration file or creates a table, temporary table or view of that name, MySQL compares a numeric key with a string literal, a called function has a set-returning overload, the side is a `FULL JOIN`, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
+- A schema snapshot that is dropped before it finishes no longer leaves its transaction open on the connection.
+- `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
+  or table is dropped while it runs.
+- A placeholder on the left of `LIKE` or `ILIKE` in a predicate (`$1 ILIKE email`) is bound instead of
+  reported as unbound. It is typed as text only when nothing else in the statement types it.
+- A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
+  `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
+  `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
+  The exit code of a config with such an entry is unchanged. An
+  `[audit] extra_rules` file that does not load is named beside the unknown ids.
+- A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
+- A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
+- A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
+- List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
+  `ruby-pg` and `php-pdo`, which failed at runtime for every element type (#438). Generated files gain a small array
+  encoder where the driver has none; every element is quoted and escaped. The R2DBC backends cast a list of JSON,
+  network or interval values from `text[]`; `macaddr` lists and other element types they send as strings still need a
+  cast in the query.
+- Lists with NULL-accepting elements now compile on `java-r2dbc`, `kotlin-r2dbc`, `csharp-npgsql` and `rust-sqlx`.
+- `ruby-pg` sends time parameters with their fraction of a second.
+- An enum or composite declared with a quoted name (`"Color"`) is quoted in the casts the generated SQL adds.
+- Enum labels containing quotes or backslashes are escaped in the generated code.
+- `INT[][]` columns compile on `java-jdbc`, `java-r2dbc` and `kotlin-r2dbc`.
+- Lists of enum values also work on `go-pgx`, `csharp-npgsql` and `rust-sqlx`. Their statements cast the placeholder
+  (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
+- An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
+  it did not define.
+- `java-r2dbc` and `kotlin-r2dbc` `:batch` functions no longer hang with the transaction left open, and do nothing for
+  an empty list or a `count` of zero.
+- `java-r2dbc` and `kotlin-r2dbc` bind `json`, `jsonb`, `inet` and `interval` parameters, and read a NULL enum column as
+  null instead of failing.
+- `csharp-npgsql` binds `null` parameters, nullable enums, `json` and `jsonb` values and lists of them, which failed to
+  compile or at runtime.
+- Lists of composite values work on `go-pgx` and `csharp-npgsql`.
+- `@optional` parameters are typed on `go-pgx` and `csharp-npgsql`, where PostgreSQL rejected the statement.
+- A cast the query already writes after a placeholder is no longer repeated (`::text[]::mood[]::mood[]`).
+- `:grouped` queries compile on `kotlin-r2dbc` and on `kotlin-jdbc` with `extension_functions`, and on the three Kotlin
+  backends also when the child row has no columns.
+- A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
+- `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
+  process.
+- `rust-sqlx`: `:batch` queries with `RETURNING` compile; the rows are fetched and dropped (#455).
+- `rust-sqlx`: a wildcard over a CTE or subquery column that the database has no name for (`a + 1`) compiles, as does a
+  bare `*` whose source is a quoted mixed-case table or alias (#455). The embedded SQL names such columns in the CTE or
+  subquery, and qualifies an expanded wildcard with the table or alias as written.
+- `@optional` placeholders are typed on every backend for PostgreSQL-family engines except DuckDB, not only
+  `typescript-pg`, `go-pgx` and `csharp-npgsql`, so the server no longer rejects the statement (#454). Composite,
+  composite array and range parameters are typed too.
+- `java-jdbc` and `java-r2dbc` declare nullable composite record components as boxed types, so a NULL field no longer
+  throws `NullPointerException` (#454).
+- `java-jdbc`, `kotlin-jdbc` and `kotlin-exposed` bind `json`, `jsonb`, `inet` and `interval` parameters on PostgreSQL,
+  which rejected them as `character varying` (#454). `kotlin-exposed` files declare `PgOtherColumnType` for these and
+  for lists.
+
+## [0.22.2] - 2026-12-18
+
+### Added
+
+- `-- @allow RULE_ID[,RULE_ID...] reason` suppresses the named rules' findings on one query in
+  `scythe check`, `scythe lint` and `scythe generate --strict`. A missing reason or rule id and an
+  unknown rule id are errors (`SC-ALLOW01`); an `@allow` that suppresses nothing is a warning
+  (`SC-ALLOW02`).
+- `scythe generate --check` runs the full generation but writes nothing: it compares each output file
+  with what generation would write, prints every stale or missing path to stderr, one per line, and
+  exits 2 if any differs and 0 if all match. It combines with `--strict`.
+
+## [0.22.1] - 2026-12-17
+
+### Added
+
+- `scythe migrate baseline --from <tool> --if-exists` exits 0 with a notice and records nothing when the
+  other tool's history table does not exist, so a "baseline, then apply" deploy step also runs on a new
+  database and on re-runs. It is valid only with `--from`; without it a missing table still exits 1.
+- PostgreSQL connections read `$PGCONNECT_TIMEOUT` (seconds; `0` waits indefinitely, as in libpq) when the
+  connection string sets no `connect_timeout`; a value that is not a number is an error naming the variable.
+
+### Changed
+
+- The TypeScript backends emit array parameters as `ReadonlyArray<T>` instead of `Array<T>`, so a caller
+  holding a `readonly T[]` can pass it. Row and result field types are unchanged.
+
+### Fixed
+
+- PostgreSQL's advisory lock functions (`pg_advisory_lock`, `pg_advisory_xact_lock`, `pg_try_advisory_lock`,
+  `pg_advisory_unlock` and their `_shared`/`_xact` forms) are typed instead of failing with
+  `UNKNOWN_FUNCTION`, and a `void` result (an advisory lock or a function declared `RETURNS void`) no longer
+  fails with `INTERNAL_ERROR: unknown neutral type: void`: `:exec`, `:exec_rows`, `:exec_result` and `:batch`
+  ignore it, and `:one`, `:opt`, `:many` and `:grouped` report an error naming the column and suggesting `:exec`.
+- A PostgreSQL `WITH ... INSERT ... SELECT`, `WITH ... UPDATE ... FROM` or `WITH ... DELETE ... USING`
+  is analyzed like the same statement without the CTE: the placeholders of the INSERT's source `SELECT`,
+  of `SET` and of `WHERE` are bound instead of failing with `UNBOUND_PLACEHOLDER`, and its `RETURNING`
+  columns are reported.
+- The SC-SEC08 cartesian-join audit rule no longer reports a join whose one side provably yields at most one
+  row: a CTE or derived table that is a `SELECT` with no `FROM`, a one-row `VALUES`, an aggregate with no
+  `GROUP BY`, or a query with `LIMIT 1`.
+
+## [0.22.0] - 2026-12-16
+
+### Added
+
+- `scythe migrate baseline --from node-pg-migrate[=schema.table]` adopts a PostgreSQL database that
+  node-pg-migrate migrated (issue #360): it reads the tool's history table (`pgmigrations` in the current
+  schema by default; it must be a table) and records the matching files, matched by file name without
+  `.up.sql` / `.sql`, as baselined. It exits 2 and records nothing when a recorded name has no file (record
+  the files that exist with `baseline <version>` instead), the history has a gap, an applied file changed or
+  two files share a name once the suffix is dropped; `--dry-run` refuses a gap too.
+  `--allow-out-of-order` accepts a gap, but the gap files stay pending, so `apply` and `verify` need
+  `--allow-out-of-order` too (or `baseline <version>`). It skips files scythe already recorded, works with
+  `--dry-run`, and does not honour the other tool's lock, so stop that tool first. A `*.down.sql` file in the
+  run order is reported with a hint to use `migration_format = "updown"` or an `*.up.sql` glob. It cannot be
+  combined with a file name and is refused up front on MySQL and SQLite.
+- `scythe migrate status --check` exits 3 after printing when a file is pending or changed or a recorded
+  version has no file, with `--format json` as well (issue #360).
+- PostgreSQL connections support TLS (rustls; issue #360). `sslmode` follows libpq: `disable`, `allow` (plain
+  text first, TLS if the server answers the plain connection with an error), `prefer` (the default: TLS is
+  attempted and the connection falls back to plain text if the server refuses it, the handshake fails or the
+  server answers the encrypted connection with an error; with several hosts the retry follows the last host's
+  error), `require` (encrypted; the certificate is not checked unless a root certificate file exists, then the
+  chain is verified as in `verify-ca`), `verify-ca` (chain checked) and `verify-full` (chain and host name
+  checked; a `hostaddr` without a `host` fails, as in libpq). A host list made only of Unix sockets never uses
+  TLS, whatever the `sslmode`; a socket mixed into a TCP list under `require` or a `verify-*` mode fails
+  closed and the next host is tried. An empty host in a list (`host=,db`, `PGHOST=a,,b`) is an error.
+  `verify-ca` and `verify-full` take their roots from `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else
+  `~/.postgresql/root.crt`, and fail when none exists; `sslrootcert=system` selects the bundled Mozilla web
+  PKI roots, not the operating system store, makes `sslmode` default to `verify-full` and is an error with any
+  other mode, as in libpq 16. Under `require` an explicit `sslrootcert` file that is missing fails naming it,
+  where libpq connects unverified. When the `allow` or `prefer` retry fails too, the error reports both
+  attempts, so a wrong password is not hidden behind a TLS error. `disable`, `allow` and `prefer` ignore
+  `sslrootcert`. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and, under `verify-full`, a
+  certificate without a subject alternative name are rejected; `~/.postgresql/root.crt` is read from `$HOME`,
+  else `$USERPROFILE`, not `%APPDATA%`. `scythe inspect`, `scythe snapshot`, `scythe check --database-url` and
+  `scythe migrate` share one connect path, and `scythe migrate` no longer rejects
+  `sslmode=require|verify-ca|verify-full`.
+- PostgreSQL commands (`inspect`, `snapshot`, `migrate`, `check --database-url`) read the libpq variables
+  `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` as defaults for
+  every keyword the connection string leaves unset, also a URL from `--database-url` or `$DATABASE_URL`.
+  With no database URL from the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`,
+  they build the connection when `PGHOST` or `PGDATABASE` is set; `PGDATABASE` alone connects to `localhost`
+  over TCP, where libpq would use its default socket. A `hostaddr` without a `host` takes the host name from
+  `PGHOST` (issue #360).
+- `set_config(text, text, boolean)` and `current_setting(text [, boolean])` are in the PostgreSQL function
+  catalog: both return text, placeholder arguments are typed text, and `current_setting` is nullable only
+  when `missing_ok` is passed and is not the literal `false` (issue #398).
+- `-- @optional` guards a predicate whose column side is a JSON access chain (`doc -> 'a' ->> 'b' = $1`,
+  `doc #>> '{a,b}' = $1`, `doc -> 0 = $1`) the same way as a column, function call or cast operand. The
+  guard stays `($1 IS NULL OR <predicate>)` and the parameter is typed from the expression (issue #397).
+  A parenthesised operand with casts (`(doc ->> 'k')::int = $1`) is guarded too; a row value with a comma, or
+  a parenthesised subquery holding the placeholder, is not an operand. A predicate followed by `#>`, `#>>`,
+  `@>` or `?` (`doc ->> 'k' = $1 #>> '{b}'`) is no longer wrapped in the middle of a larger expression.
+- `json_types_import = "../types/json"` on a TypeScript `[[sql.gen]]` target imports the types named by
+  `-- @json` annotations: the generated file starts with one `import type { A, B } from "../types/json";`
+  listing the sorted, de-duplicated types the queries reference (root identifier of each type path, from
+  `-- @json` and `-- @type col = json_typed<...>`), and no import when none is referenced. With the option
+  set, a `json_typed<...>` argument that is not a type name (`typeof x`, `Foo | null`) is an error, since the
+  import is computed from its identifiers; without it any non-empty spelling is accepted as before. Neutral names
+  (`int32`, `uuid`, `enum::`, `composite::`, manifest scalars) and TypeScript globals (`Array`, `Record`,
+  `Date`, `Awaited`, `Error`, ...) are never imported, so a user type named like a global is not either. With
+  `output_layout = "per_file"` each module imports only its own types and a relative specifier (`.`, `..`,
+  `./x`, `../x`) is rebased for modules in subdirectories. A type named like a declaration or import of the
+  module (an enum, row type, `Pool`, `z`, or a shared `_common.ts` declaration) is an error with a rename hint,
+  and an empty value, or a backend that does not write TypeScript modules (`javascript-*` included), is a
+  config error. Under `moduleResolution = "node16"` or `"nodenext"` write the extension yourself
+  (`../types/json.js`), the specifier is written as given (issue #399).
+- `schema_external = ["db/external.sql"]` on a `[[sql]]` block lists type-only schema files, for tables that
+  a library creates at runtime. `generate`, `check`, `lint` and the `check --database-url` drift comparison
+  read them (before the `schema` files, as plain SQL), but `scythe migrate` never applies, lists or
+  baselines them and `scythe audit` and the migration rules skip them. A file matched by both `schema` and
+  `schema_external`, or a `schema_external` pattern that matches nothing, is an error for those commands (issue
+  #400). `scythe fmt` leaves external files alone, they are read as plain SQL (down sections cut) whatever
+  `migration_format` says, and a `schema_external` pattern that matches nothing does not stop `scythe migrate`.
+- `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
+  by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
+  is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with
+  `AnalyzeOptions` and `ArrayElements`.
+- PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
+  clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
+  the clause exactly as written (issue #317). `scythe audit` reads them too. A literal or quoted
+  identifier between the words (`FOR NO 'x' KEY UPDATE`) is no longer taken for whitespace: the
+  statement is rejected as before.
+- `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
+  only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
+  `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
+  `*.down.sql` migrations. A malformed file is an error (issue #359). A leading byte order mark is ignored,
+  the `*.up.sql` / `*.down.sql` suffixes match ignoring case, and MySQL `#` comments count as comments
+  before the up marker. The default `plain` format stops at a dbmate or goose down marker only, not at
+  node-pg-migrate's, whose loose markers also match ordinary comments.
+- `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves out
+  of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how many
+  live objects the globs matched (issue #357). A glob that is not valid is an error that names it before any
+  database is contacted, `**` means the same as `*`, and a qualified glob also ignores a DDL object written
+  without a schema.
+- `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
+  over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
+  finding writes nothing, reports the findings of all blocks together and exits 2, the code
+  `scythe check` uses for findings (issue #330).
+- Parameter types are inferred for `INSERT ... SELECT $1, $2` (from the target columns), the
+  regular-expression operators `~`, `!~`, `~*`, `!~*`, `RLIKE` and `SIMILAR TO` (text), the JSON
+  accessors `#>`, `#>>` (text-array path), and row-value comparisons `(a, b) < ($1, $2)` (pairwise)
+  (issue #318). Only a projected placeholder, or a cast of one, takes the target column's type; a
+  placeholder nested in an expression (`substr(email, $1)`) is typed by its own context.
+- Arguments of `make_interval(...)` are typed and named (`days => $1` is an `int32` named `days`).
+- A parameter whose type cannot be inferred fails with `UNRESOLVED_TYPE`, naming the query and the
+  placeholder and suggesting an explicit cast, instead of `INTERNAL_ERROR: unknown neutral type`
+  (issue #318). The key of a `->` or `->>` accessor is deliberately left untyped, since a `json`/`jsonb`
+  operand accepts a key or an index: cast it (`$1::text`).
+- `-- @type $N = <neutral_type>` declares a parameter's type when no cast can express it
+  (issue #318). A duplicate `@type $N`, or one that disagrees with an explicit cast on that
+  placeholder, is an `INVALID_ANNOTATION` error.
+- New public API: `ErrorCode::UnboundPlaceholder` and `scythe_core::analyzer::numbered_placeholders`.
+- `-- @row <TypeName>` names a query's row type so several queries share one
+  declaration. The TypeScript backends emit the type once; two queries that
+  declare the same name with different columns fail generation with an error
+  naming both. Other backends ignore the annotation.
+- `typescript-pg` accepts `zod_parse = true` (with `row_type = "zod"`), which
+  validates every returned row with the generated Zod schema instead of
+  casting it.
+- `output_layout = "per_file"` on the TypeScript backends writes one module
+  per query file (`queries/users.sql` becomes `users.ts`) plus a shared
+  `_common.ts`, with relative ESM `.js` specifiers. `scythe check` verifies
+  every module.
+- `--format github|junit|gitlab|gcc` for `lint`, `check`, `audit` and `inspect`
+  (alias `compact` for `gcc`). `github` emits GitHub Actions workflow commands
+  for inline pull-request annotations (GitHub displays at most 10 error and 10
+  warning annotations per step), `junit` JUnit XML with `errors="0"` on every
+  suite, `gitlab` GitLab Code Quality JSON with stable fingerprints, and `gcc`
+  `file:line:col: severity: message [RULE]`. Findings without a line are
+  reported at line 1, and paths are reported relative to the working directory
+  (including through symlinked prefixes such as `/tmp` and `/private/tmp`), so
+  run `scythe` from the repository root in CI. A clean `junit` run emits one
+  passing `scythe` test case, and `gitlab` fingerprints ignore the finding's
+  position so they survive edits that move it (issue #351).
+- `scythe fmt` accepts `[fmt] exclude = [...]` in `scythe.toml` and a
+  repeatable `--exclude <glob>` flag to leave files, such as applied migrations
+  under `schema`, unformatted. Excludes apply to files named on the command
+  line as well as config-resolved ones, so a pre-commit hook that passes
+  filenames honours them. Paths and patterns are made absolute and normalised
+  lexically before matching, unknown keys under `[fmt]` are an error in both
+  modes, and `[fmt] exclude` applies to `scythe fmt` only, not `scythe lint`
+  (issue #316).
+- `SC-SEC13` (`plpgsql-dynamic-sql-injection`, error, CWE-89, Postgres only)
+  reports `EXECUTE` statements in `LANGUAGE plpgsql` function and procedure
+  bodies that build the command string from a function parameter or variable
+  with `||`, `concat` or `format('%s')` instead of `quote_ident` /
+  `quote_literal` / `quote_nullable` (unqualified or `pg_catalog.`-qualified),
+  `%I` / `%L` or `USING`. A variable is tainted when it receives a tainted
+  value by `:=`, `=`, `DECLARE v text DEFAULT`, `v ALIAS FOR $n`,
+  `SELECT ... INTO`, `FOR v IN SELECT ...` or `FOREACH v IN ARRAY ...`; the
+  value flows through every function except the sanitizers and `length`,
+  `strpos` and similar, and comparisons do not carry it. Only a cast of the
+  whole operand to a safe type (`::int`, `CAST(x AS bigint)`) sanitizes it,
+  and a parameter reassigned only through sanitizers (`tbl :=
+  quote_ident(tbl)`) is clean afterwards. `$n` counts every declared
+  parameter, `OUT` ones included. The finding notes when the routine is
+  `SECURITY DEFINER`. The rule uses a hand-written scanner and a single
+  severity (issue #346).
+- `SC-SEC14` (`plpgsql-body-not-inspected`, warn, CWE-89, Postgres only)
+  reports a PL/pgSQL routine whose body the `SC-SEC13` scanner cannot read (an
+  unterminated string, quoted identifier or comment, or a body that is not a
+  string literal), so an unread body is neither an injection error nor a
+  silent pass (issue #346).
+- `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
+  still means the output column when the query has one of that name; a name that matches neither a
+  column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).
+- `-- @nullable_elements <param>[, ...]` allows NULL elements in an array parameter: `array<int32>`
+  becomes `array<nullable<int32>>`, rendered per backend as `Array<number | null>`, `Vec<Option<i32>>`,
+  `list[int | None]`, `[]*int32`, `List<Int?>`, `List<int?>`, and so on (issue #321).
+- `-- @json <param> = <Type>` and `-- @json $N = <Type>` type a `json`/`jsonb` parameter. A
+  `-- @type $N = json_typed<Type>` override no longer conflicts with a `$N::jsonb` cast (issue #322).
+- New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
+  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`; both parse the
+  SQL and run the placement check `analyze` runs, returning `Result<String, ScytheError>`),
+  `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
+  `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
+  so the rewrite and the backends share it).
+- Lint rule `SC-S08` (`param-without-explicit-cast`, warn): flags a parameter whose type rests only
+  on a literal it is compared with (`$1 > 0`, `$1 > -1`, `COALESCE($1, 'x')`, `COALESCE($1, NULL, 0)`)
+  and suggests the cast in the dialect's syntax, with the placeholder as the query writes it:
+  `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, and the
+  equivalents on MSSQL, Oracle and Snowflake. The message names the placeholder as written (`?`, `@p1`,
+  `:1`, `$1`; a positional `?` carries its number, `? (#2)`), and a decimal is cast to the dialect's
+  maximum precision: `DECIMAL(65, 30)` (MySQL) or `DECIMAL(38, 18)`/`NUMBER(38, 18)` (MSSQL, Oracle,
+  Snowflake). The scale is 30 on MySQL and 18 elsewhere, so a longer fraction rounds, and on MSSQL,
+  Oracle and Snowflake at most 20 integer digits fit. A typed binding of the placeholder
+  elsewhere in the query (`$1 > 0 AND id = $1`) replaces the literal's type, whichever comes first.
+  `AnalyzedQuery::weak_params` and `WeakParam` (position, literal and placeholder) expose the same
+  classification (issue #345).
+- Implicit columns resolve with their types: SQLite `rowid`, `_rowid_` and `oid` on a table that is not
+  `WITHOUT ROWID` (`int64`, never NULL, matched case-insensitively even when quoted), and the PostgreSQL
+  system columns `ctid` (`string`), `xmin`, `xmax`, `cmin`, `cmax` and `tableoid` (`int64`) on tables and
+  materialized views. They are not provided on plain views, CTEs, derived tables, DuckDB, Redshift or
+  CockroachDB, and never appear in `SELECT *`. Each source is searched on its own, declared columns first:
+  a declared column shadows an implicit one of the same name in its own source, and an unqualified name
+  that two sources provide, declared or implicit, is an `AMBIGUOUS_COLUMN` error. A SQLite `WITHOUT ROWID`
+  table and a PostgreSQL materialized view change the catalog fingerprint; no other catalog's moves.
+  An implicit column as an `INSERT` or `UPDATE` target is not supported yet. Most PostgreSQL drivers do
+  not return `xid`, `cid`, `oid` or `tid` as an `int64` or a string, so generating code for such a column
+  fails with `UNRESOLVED_TYPE` and asks for a cast (`ctid::text`, `xmin::text::bigint`) unless the backend
+  decodes it: `python-asyncpg` decodes `oid`, `xid`, `xid8` and `cid`, `python-psycopg3` decodes `oid` and
+  `tid` (issue #372).
+- `catalog::RelationKind::MaterializedView` and `RelationDefinition::materialized_view` declare an
+  inspected PostgreSQL materialized view, which has the system columns; `catalog::Table` is
+  `#[non_exhaustive]` and built with `Table::new`. A catalog built by inspecting a database never
+  declares a materialized view, so its queries do not see the system columns on one; declare it with
+  `RelationDefinition::materialized_view` or in the schema DDL.
+- `-- @fragment name(@a)` ... `-- @end` and `-- @include name` share SQL between queries. Fragments live in
+  the query files or in files listed under the new `fragments` key of `[[sql]]`, may include other fragments,
+  and are expanded before analysis. Named parameters are renumbered to the next free `$N` (every engine that
+  parses as PostgreSQL: `postgresql`, `postgres`, `pg`, `cockroachdb`, `crdb`, `redshift` and `duckdb`). A `--
+  @fragment`, `-- @end` or `-- @include` line inside a block comment or a multi-line string is text. A file
+  listed under both `queries` and `fragments` is read once, and a file only under `fragments` may not declare
+  a query. Errors in a definition (duplicate fragments, cycles, unused parameters, an unclosed body, a
+  fragment that expands to more than 256 KiB or nests includes more than 16 levels deep) stop `generate`,
+  `lint` and `audit` with the file and line; `scythe check` reports one as an `SC-PARSE01` finding, skips that
+  `[[sql]]` block (no "All queries valid." and no `--database-url` verification, even with `SC-PARSE01`
+  downgraded to a warning) and goes on with the other blocks and the report. An unknown fragment or bad `--
+  @include` in a query is an `SC-PARSE01` finding in `scythe check` and `scythe lint`, which keep checking the
+  rest; the message carries the file and line once. A `-- @fragment` body holds SQL, plain comments and `--
+  @include` lines: any other `-- @word` line (`@name`, `@returns`, `@variants`, a custom annotation, ...) is
+  rejected with the fragment name and line, because after expansion it would be an annotation of every query
+  that includes it. `scythe audit` expands fragments and examines each query as written, with a `-- @variants`
+  query audited on every combination (a finding only some combinations produce names the combination), and
+  reports lines of the file as written; a bad `-- @include` stops the audit with the file and line, and a
+  `fragments` key under `[[sql]]` is honoured. `scythe lint a.sql b.sql` shares the fragments of all the given
+  files, as `scythe audit a.sql b.sql` does (issue #327). Files of different `[[sql]]` blocks may define the
+  same fragment name: when sharing every file's fragments finds a duplicate, each file with queries sees its
+  own fragments plus those of the files without queries, and only a name defined twice within that view is an
+  `SC-PARSE01` finding. `scythe audit a.sql b.sql` resolves fragments the same way.
+- `-- @inlcude`, `-- @fragmnt` and `-- @varients` get the "did you mean" suggestion of a misspelled keyword,
+  so a mistyped `@include` no longer disappears into a custom annotation unnoticed. The singular or plural of
+  a structural keyword (`@variant`, `@fragments`, `@includes`) and a name with another first letter
+  (`@exclude`, `@invariants`) are custom annotations and are not flagged.
+- `-- @variants name = a | b` with `{{name}}` markers selects an `ORDER BY` column, direction, lock mode or
+  table name from an allowlist at run time. All combinations (at most 32) are analyzed and must return the
+  same columns, parameter types, nullability and positions (parameter names may differ between combinations;
+  the first combination's names are used); only a marker in live SQL is replaced, never one in a string
+  literal, quoted identifier or comment, identically in analysis, `check --database-url` and generated code.
+  The `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
+  `typescript-wasm-sqlite`, `typescript-duckdb` and `typescript-snowflake` backends (and their JavaScript
+  forms) generate one function with a union-typed argument that picks the SQL with a function over the allowed
+  keys and throws `Error("scythe: invalid <variant> value")` on any other value; other backends reject the
+  query with an error naming the backend. The query rules (`scythe lint`, `scythe check` and `generate
+  --strict`) run on every combination: a finding every combination produces is reported once, any other is
+  reported per combination with `(variant: name = option)` appended. `@variants` cannot be combined with
+  `@optional`, `:batch` or `:grouped`, a variant argument may not share a name with the connection argument,
+  another variant or a parameter, and errors name the file and first line of the query. `Query` gains
+  `variants: Option<VariantTemplate>` and `AnalyzedQuery` gains `variants: Vec<VariantSpec>` (issue #328).
+- `scythe audit` builds a per-file migration context (`FileContext`, read by matchers through
+  `LintContext::file`): the transaction a statement runs in (explicit `BEGIN` / `COMMIT` blocks and
+  savepoints, or the transaction a migration runner wraps the file in), the `search_path` in effect (`SET`,
+  `SET LOCAL`, `RESET`), and the tables, types, columns, `NOT VALID` constraints and enum values created
+  earlier in the file (issue #332). `[audit] migration_transaction = "auto" | "per-file" | "none"` says
+  whether the runner wraps files; `auto` infers it from dbmate and goose markers. Each dbmate `-- migrate:up`
+  / `-- migrate:down` and goose `-- +goose Up` / `Down` section is its own transaction and session, and the
+  statements before the first marker, which the runner never runs, are not checked. `ROLLBACK` and `ROLLBACK
+  TO` discard what was created inside the rolled-back span and return the `search_path` to its value at
+  `BEGIN` or at the savepoint. An unqualified name resolves through the effective `search_path` (quoted
+  schemas keep their case, `SET search_path = ''` is an empty path), `ALTER TABLE ... RENAME TO`, `DROP
+  TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and `ALTER TYPE ... RENAME TO` update the tracked objects,
+  and `SET LOCAL` is kept apart from `SET`. A `CALL`, an `EXECUTE`, a `DO` block whose code names
+  `search_path`, `set_config`, `EXECUTE` or `RESET` as a word (not inside an identifier such as `executed_at`,
+  a comment or a string, and not the `EXECUTE` of a `GRANT` or `REVOKE`), and a `set_config(...)` call that
+  can reach `search_path` make the `search_path` unknown (a function a `DO` block calls is not followed), and
+  so does a statement the parser could not read whose text starts with `SET`, `RESET`, `DISCARD`, `CALL` or
+  `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements, `EXPLAIN`,
+  `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and other DDL do
+  not, parsed or not: no unqualified name then resolves to something the file created, so SC-MIG03 does not
+  exempt it. A session `SET search_path`, `RESET` or `DISCARD ALL` makes it known again, and a rollback undoes
+  the uncertainty of the span it rolls back. A `set_config(...)` call that is the whole statement (an alias is
+  fine; `FROM`, `WHERE`, `LIMIT`, `OFFSET`, `FETCH`, `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` and
+  locking clauses are not) and whose arguments are literals (`'x'`, `E'x'` or either under a cast to `text`,
+  `varchar` or `character varying` without a length) is read as the `SET` it stands for, whichever setting it
+  names. An unparsed `ALTER TABLE ... SET SCHEMA` or `ALTER TYPE ... SET SCHEMA` moves the table or type it
+  names (a value added to the type is used by its new name); one it cannot read exactly makes the file forget
+  the objects it mentions (their columns, changes, type renames and added values), without touching the
+  `search_path`. A statement before the first dbmate or goose marker is not reported as unparseable or
+  unanalysed either, since the runner never runs it.
+- `scythe audit` with files named on the command line builds the catalog from the config's `[[sql]]` schema
+  globs, as config mode does, so SC-MIG26 sees a table created in an earlier file. Without a config the
+  catalog is empty and the table's columns are unknown. The `[[sql]]` block of each file is chosen first (the
+  block whose schema globs contain the file, else the first block of the audit's dialect), and only a chosen
+  block is validated and loaded, so a broken block no audited file belongs to does not fail the run; a block
+  with `schema_source = "execute"` executes its schema when it is chosen. A file held by a block of another
+  dialect than `--dialect` prints a warning naming both. sql-migrate (`-- +migrate Up` / `Down`, whose
+  `notransaction` option opts that section out; the command names are case-sensitive as in sql-migrate, and
+  `StatementBegin` / `StatementEnd` open no section) and node-pg-migrate (a comment that is exactly `Up
+  Migration` or `Down Migration`, in any case, counted only in a file with no dbmate, goose or sql-migrate
+  marker) markers open sections like dbmate and goose. SC-MIG03 also exempts an index on a materialized view
+  created earlier in the file (it follows an `ALTER ... RENAME TO` or `SET SCHEMA` like a table), SC-MIG05
+  exempts a table created earlier in the file, and SC-MIG18 does while the table holds no rows: an `INSERT`,
+  `COPY ... FROM`, `UPDATE` or `MERGE` that targets the table after it is created (also inside a `WITH`
+  clause, and when the parser rejects the statement, which may have filled any table created so far), or
+  `CREATE TABLE ... AS`, ends the exemption (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and
+  SC-MIG08 is not exempt. SC-MIG22 reports `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect
+  = false`. Findings come in statement order. Statement text is read only for PostgreSQL files.
+- `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
+  text of a statement the parser could not read, with the same file context as parsed statements.
+  `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text, and
+  `scythe_core::code_tokens_as_text_iter` returns them one at a time. `LintContext::new` and
+  `LintContext::with_file` build a context.
+- SC-MIG22 concurrent-ddl-in-transaction: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+  `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` / `SYSTEM` / `SCHEMA`, `CLUSTER` without a table, `VACUUM`,
+  `CREATE` / `DROP DATABASE`, `CREATE` / `DROP TABLESPACE`, `CREATE` / `DROP SUBSCRIPTION`, `ALTER SYSTEM`,
+  `ALTER DATABASE ... SET TABLESPACE` and `DETACH PARTITION ... CONCURRENTLY` inside a transaction block,
+  including statements the parser cannot read (issue #335); `REINDEX (CONCURRENTLY false)` is not
+  concurrent. A dbmate `transaction:false` section holding other statements is sent as one
+  multi-statement string, which PostgreSQL runs as an implicit transaction, so a `CONCURRENTLY` statement
+  sharing it is reported too, also with `migration_transaction = "none"`.
+- SC-MIG26 enum-value-used-in-same-transaction: an enum value added by `ALTER TYPE ... ADD VALUE` and
+  bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or
+  typed literal, a default); a literal bound to another column is not reported (issue #339). A column
+  written with a qualifier (`d.m`, `diary.m`) is matched against the relation the qualifier names, column
+  names are compared exactly after case folding, the columns of a table that is not created in the file
+  come from the catalog with the file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
+  applied, also after an `ALTER TABLE ... RENAME TO` or `SET SCHEMA`. A table the file creates with a
+  column list (`()` lists none) has only the columns it lists, one created with `(LIKE source)` has the
+  columns `source` had then (also after a rename or move), and one created with `PARTITION OF parent` has
+  the columns `parent` has, following a rename or move of `parent` and keeping the columns it had when
+  `DETACH PARTITION` ran; the changes made before a `DROP TABLE` do not reach a table of the same name
+  created after it. A table created with `AS` or `INHERITS` has columns that cannot be told. A column follows an
+  `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be told is skipped: an unqualified
+  name the file created, changed or moved in a schema scythe could not tell (the `search_path` was
+  unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
+- SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
+  the constraint `NOT VALID` (issue #340).
+- SC-MIG21 unnamed-constraint (warn): a `UNIQUE`, `FOREIGN KEY`, `CHECK` or `EXCLUDE`
+  constraint written without `CONSTRAINT <name>` in `CREATE TABLE` (table constraint or inline in a
+  column), `ALTER TABLE ... ADD` or `ALTER TABLE ... ADD COLUMN`, whose generated name (`..._key`,
+  `_fkey`, `_check`, `_excl`) can differ between environments (issue #334). `PRIMARY KEY` is not in the
+  default `kinds`, because PostgreSQL always names it `<table>_pkey`; a custom rule can list `primary_key`.
+  `NOT NULL`, `DEFAULT`, an unnamed `UNIQUE` or `PRIMARY KEY` added `USING INDEX`, `CREATE UNIQUE INDEX` and
+  temporary tables are not reported. The message names the columns the constraint covers (`columns`
+  binding). The matcher's `kinds` list (`unique`, `primary_key`, `foreign_key`, `check`, `exclude`) narrows
+  the kinds in a custom rule.
+- SC-MIG23 data-change-mixed-with-ddl (warn): an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` in the
+  transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX`, a `TRUNCATE`
+  or a `LOCK TABLE` in a mode that blocks writers (`SHARE` and stronger; no mode means `ACCESS EXCLUSIVE`)
+  on a table the file did not create (issue #336). Only the first data change after the DDL is
+  reported, and the message names the DDL statement. `ALTER TABLE` forms that take only `SHARE UPDATE
+  EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION` on the parent, `SET` / `RESET (storage parameter)`,
+  `ALTER COLUMN ... SET STATISTICS`, `CLUSTER ON`, `SET WITHOUT CLUSTER`), a `DROP TABLE`, a `LOCK TABLE` in a
+  weaker mode, tables the file created, seed `INSERT ... VALUES` or constant `INSERT ... SELECT` without a
+  `FROM` clause, and autocommit statements are exempt. `ATTACH PARTITION` also takes `ACCESS EXCLUSIVE` on the
+  attached table, which a later data change on it hits. Not
+  seen: a `DROP INDEX` lock, data changes made by `DO`, `CALL` or `SELECT fn()`, and tables locked only
+  through a foreign key or `CASCADE`.
+- SC-MIG24 set-not-null-on-existing-column (warn): `ALTER COLUMN ... SET NOT NULL`, which scans the table
+  under `ACCESS EXCLUSIVE` (issue #337). Not reported on a table the file created while it holds no
+  rows, nor after the file added and validated a `CHECK (col IS NOT NULL)` constraint (alone or joined by
+  `AND`), which PostgreSQL 12 and later use to skip the scan; a check that is still `NOT VALID`, was
+  dropped or rolled back, or is dropped by the same statement does not count. `DROP COLUMN` of any column
+  the check's expression reads (not only the one it proves non-null: `CHECK (email IS NOT NULL AND
+  length(name) > 3)` is gone once `name` is dropped, as PostgreSQL drops it) ends the check, and
+  `RENAME COLUMN` of any of them carries it to the new name. The message offers a one-statement
+  `ADD COLUMN ... NOT NULL DEFAULT <constant>` for a new column and the PostgreSQL 18 `NOT NULL ... NOT
+  VALID` route. Fires under `scythe lint` too, where the file is not known.
+- SC-MIG25 volatile-default-table-rewrite (error): `ALTER TABLE ... ADD COLUMN` with a `DEFAULT` that calls a
+  listed volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(...)`, also nested
+  in a cast or operator), a stored generated column, an identity column or a `serial` column, each of which
+  rewrites the table (issue #338). Constant and stable defaults (`false`, `now()`, `current_timestamp`) are
+  catalog-only on PostgreSQL 11 and later and are not reported. A column of a domain type with constraints
+  (`CREATE DOMAIN ... CHECK` / `NOT NULL` in the file; a domain the file did not create is not known and is
+  not reported; `ALTER DOMAIN ... ADD CONSTRAINT` / `SET NOT NULL` and a domain created over a constrained
+  domain count as constrained) is reported, since it scans or rewrites the table. A column added to an empty
+  table the file created is exempt. The volatile functions are the rule's `functions` list; the matcher takes
+  a required `mode = "volatile"`.
+- SC-MIG39 default-of-unknown-volatility (warn, postgres): `ADD COLUMN` whose `DEFAULT` calls a function
+  that is not on SC-MIG25's volatile list, not on the rule's `non_volatile_functions` list (`now()`,
+  `lower()`, `md5()`, `to_jsonb()`, ...) and not created earlier in the file as `IMMUTABLE` or `STABLE`
+  (issue #338). PostgreSQL treats a user function as `VOLATILE` unless declared otherwise, and a volatile
+  default rewrites the table. It is the same matcher as SC-MIG25 with `mode = "unknown_volatility"`. Under
+  `scythe lint` there is no file context, so a function created in the file counts as unknown. Functions
+  the file created are tracked by schema and signature: a call is judged by the overload its argument count
+  selects (defaults and `VARIADIC` counted), overloads of one arity are told apart by explicit casts
+  (`f(x::int)`), and when the call does not settle it (an untyped literal) every
+  overload that could take it must be `IMMUTABLE` or `STABLE`, and a call with a named argument is not
+  matched to a signature, so every overload of the name must be. A column added to an empty table the file
+  created is exempt. `CREATE OR REPLACE` replaces only the
+  overload of the same input types, `ALTER FUNCTION ... IMMUTABLE | STABLE | VOLATILE`, `RENAME TO` and
+  `SET SCHEMA` and `DROP FUNCTION f(types)` follow the overload they name, and an `ALTER` or `DROP` of a
+  function or routine the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every
+  function of the names it mentions. A qualified call (`billing.f()`) is judged only by functions of that
+  schema. Not followed: `ALTER ... DEPENDS ON EXTENSION`, ownership changes, implicit argument
+  conversions between overloads of one arity, and `pg_catalog` functions the file shadows.
+- `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions and the domains
+  with constraints the file created and the locks and bulk data changes of a transaction
+  (`FileContext::check_proves_not_null`, `FileContext::lock_held_before`,
+  `FileContext::non_volatile_function_created_before`, `FileContext::constrained_domain_created_before`, and
+  the `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change` names the table and
+  kind (`BulkDataChange`) of an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`.
+- `crate::audit::lock_table` maps each DDL statement shape to the PostgreSQL lock it takes (`LockMode`,
+  `locks_of`): `CREATE INDEX` is `SHARE`, its `CONCURRENTLY` form `SHARE UPDATE EXCLUSIVE`, `DROP INDEX`,
+  `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` and `DETACH PARTITION`
+  `ACCESS EXCLUSIVE`, `ADD FOREIGN KEY` and `CREATE TRIGGER` `SHARE ROW EXCLUSIVE` (`ADD FOREIGN KEY` on
+  both tables), `DROP TRIGGER` `ACCESS EXCLUSIVE`, `VALIDATE CONSTRAINT` `SHARE UPDATE EXCLUSIVE`, any
+  other `ALTER TABLE` action `ACCESS EXCLUSIVE`, and whether the request waits (`LOCK TABLE ... NOWAIT`
+  does not). The rules below read it, and their messages name the lock and what it blocks (issue #344).
+  SC-MIG03 and SC-MIG05 name the lock the table gives: `SHARE` for a plain `CREATE INDEX` (writes wait,
+  reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`.
+- SC-MIG20 require-lock-timeout: a statement that takes `SHARE` or a stronger lock (one that blocks writes) on
+  a table the file did not create, with no `lock_timeout` in effect. `SHARE UPDATE EXCLUSIVE` statements
+  (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`) block no reads or writes while they wait. `SET`, `SET LOCAL`, `set_config`,
+  `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;
+  it reports once per transaction, on the first statement whose finding is not suppressed inline (issue
+  #333). `LOCK TABLE ... NOWAIT` never waits and is not reported. A `DO` block whose code names
+  `lock_timeout`, and a `set_config(...)` call that can name it (a non-literal name, value or flag, or a
+  `FROM` / `WHERE` clause), may have set one, so the rule stays silent until the file sets it again.
+  `CREATE TRIGGER` (`SHARE ROW EXCLUSIVE`) and `DROP TRIGGER` (`ACCESS EXCLUSIVE`) are reported too.
+  Fires only under `scythe audit`.
+- SC-MIG28 drop-index-not-concurrent, SC-MIG29 reindex-not-concurrent, SC-MIG30
+  refresh-matview-not-concurrent, SC-MIG31 detach-partition-not-concurrent and SC-MIG32
+  table-rewriting-maintenance (`VACUUM FULL`, `CLUSTER`, `ALTER TABLE ... SET TABLESPACE` / `SET LOGGED` /
+  `SET UNLOGGED`, `LOCK TABLE` in `ACCESS EXCLUSIVE` mode). A table or materialized view created earlier
+  in the file, and an index on one, is exempt (issue #341). `REINDEX`, `VACUUM FULL`, `CLUSTER` and
+  `SET TABLESPACE` have no parse tree and are read from the statement text, so they fire only under
+  `scythe audit`.
+- SC-MIG26 also reports an enum value used through `INSERT ... SELECT` (the literals of the projection,
+  of either arm of a `UNION`, of a parenthesised query and of a `SELECT * FROM (VALUES ...)` are mapped to
+  the target columns by position; the items after a `*` are not) and through
+  `ALTER COLUMN ... SET DEFAULT 'v'` on an enum column (issue #368). The target columns of an
+  `INSERT`, the assignments of an `UPDATE` or `ON CONFLICT DO UPDATE` and the column of `SET DEFAULT` are
+  columns of the table written to, never of a table the statement only reads. A literal written `E'v'` or
+  `$$v$$` is read like `'v'`. A literal in a `UNION` arm is still reported, although PostgreSQL may raise
+  an error other than `unsafe use of new value` for such a statement.
+- Six more migration-safety rules (issue #342), all PostgreSQL-only:
+  - SC-MIG33 ban-truncate (warn): `TRUNCATE` without `CASCADE`, which SC-MIG08 keeps reporting; a table
+    created earlier in the file that holds no rows is exempt.
+  - SC-MIG34 ban-drop-constraint (warn): `ALTER TABLE ... DROP CONSTRAINT`; a table created earlier in
+    the file is exempt.
+  - SC-MIG35 prefer-robust-stmts (off by default; enable with `[lint.rules] "SC-MIG35" = "warn"`): `CREATE
+    TABLE`/`INDEX`/`EXTENSION`/`SCHEMA`/`SEQUENCE` without `IF NOT EXISTS`, `DROP` (of a table, view, index,
+    schema, sequence, type, function, procedure, trigger, policy, rule, extension, domain or operator) without
+    `IF EXISTS`, `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` and `DROP CONSTRAINT` without `IF
+    EXISTS`. A statement inside a transaction is not reported, since a failure there undoes the statements
+    before it. A `CREATE INDEX CONCURRENTLY` is re-runnable only when an earlier statement of the file runs
+    `DROP INDEX [CONCURRENTLY] IF EXISTS` on the same index, in the schema of the table the index is built on
+    (a failed build leaves an invalid index that a retry would find and `IF NOT EXISTS` would keep); without
+    that drop it is reported, also with `IF NOT EXISTS`, and the advice is to drop the possibly invalid index
+    first. An unnamed `CREATE INDEX` is advised to be named (`IF NOT EXISTS` needs an index name). `DROP INDEX
+    CONCURRENTLY` is not judged, because the parser has no grammar for it.
+  - SC-MIG36 multiple-alter-table (warn): consecutive `ALTER TABLE` statements on the same table that could be
+    one statement (fewer lock acquisitions and table passes; most actions take `ACCESS EXCLUSIVE`, but
+    `ADD FOREIGN KEY` takes `SHARE ROW EXCLUSIVE`, which merging raises); fires under `scythe audit` only.
+    Only actions that add or drop a column or constraint, or alter a column, are counted. A statement
+    PostgreSQL could not run merged, because it runs the actions of one statement by pass rather than in the
+    order written, starts a new run: `ALTER COLUMN ... TYPE`, `DROP DEFAULT`, `DROP NOT NULL` or `DROP COLUMN`
+    of a column an earlier statement added, `DROP CONSTRAINT` after `SET NOT NULL`, a `DROP COLUMN` of a
+    column an earlier statement added or altered (or any `DROP COLUMN` after an `ADD CONSTRAINT`), and an
+    action that undoes an earlier one on the same target (`DROP NOT NULL` after `SET NOT NULL`, `DROP DEFAULT`
+    after `SET DEFAULT`, `DROP CONSTRAINT c` after `ADD CONSTRAINT c`). Table names are resolved through the
+    `search_path` when it is known (`accounts` and `public.accounts` match under the default path) and
+    compared as written when it is not. A table created earlier in the file that holds no rows is exempt.
+  - SC-MIG37 add-exclusion-constraint (error): `ALTER TABLE ... ADD CONSTRAINT ... EXCLUDE`; a table created
+    earlier in the file that holds no rows is exempt.
+  - SC-MIG38 add-json-column (warn): a `json` column, in `CREATE TABLE` and `ADD COLUMN`, a `json[]` column,
+    and `ALTER COLUMN ... TYPE json`, each also written `pg_catalog.json` (quoted or not). The
+    `column_type_disallowed` matcher takes the optional `include_array_elements` and `include_type_changes`
+    arguments for the last two; the other rules that use it are unchanged.
+- A lint fixture can declare `expected.lint.absent_rules`, a list of rule ids that the generated test asserts
+  are not reported (until now a fixture could only name violations that must be present).
+- Views are linked to the tables, views, functions and types they read, so on PostgreSQL `DROP ... CASCADE`
+  removes the views over a dropped object (and the views over those), including views that read it through
+  a table function (`FROM f(...)`), a typed literal (`mood 'ok'`) or an array cast (`::mood[]`); a `WITH`
+  alias shadows a table only within the query that declares it, and a plain `WITH` alias is not visible to
+  itself or to the aliases declared after it. A function never refuses a drop (built-in
+  functions and overloads make resolving a bare name unreliable), but `DROP FUNCTION ... CASCADE` removes the
+  views that call it once its last overload is gone. A call counts only through a qualified name or the
+  replay `search_path`, so a view calling the built-in `lower(...)` survives `DROP FUNCTION app.lower(...)
+  CASCADE` (issue #365).
+- Views are also linked to the columns they read (named anywhere in the query, or every column a `SELECT *`
+  expands to), so on PostgreSQL `ALTER TABLE ... DROP COLUMN` of a column a view reads is a syntax error that
+  names the views, and with `CASCADE` it drops those views and the views over them. A column no view reads
+  drops as before, and `RENAME COLUMN` and `RENAME TO` keep the links. An unqualified column counts for every
+  relation of the query that has a column of that name, so a view may be taken to read a column it only
+  shares a name with. `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` also drop the table columns of
+  that type, and the views that read those columns; without `CASCADE` the columns stay (issue #365).
+- A catalog built from an inspected PostgreSQL database links its views to what they read, from the
+  definition `pg_get_viewdef` reports, so it refuses and cascades drops as a replayed schema does.
+  `RelationDefinition::query` attaches a view's definition; one that does not parse as a single query is kept
+  without relation or column dependencies (so a drop of what it reads is neither refused nor cascaded to it)
+  rather than failing the catalog build, while a replayed `CREATE VIEW` that does not parse stays an error
+  (issue #365).
+- A column qualified by an unaliased quoted table (`SELECT "Orders".total FROM "Orders"`, `"Orders".*`) counts
+  as read by a view, so `ALTER TABLE "Orders" DROP COLUMN total` is refused or cascaded (issue #365).
+- `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
+  are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
+  through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;
+  `CatalogBuilder::search_path` does not affect replay. An unqualified `CREATE` goes to the first schema the
+  path names, as schemas are commonly created outside the replayed files, unless a replayed `DROP SCHEMA`
+  removed it (`public` is the fallback). `"$user"` is skipped. An unqualified `CREATE` under an empty path (as
+  set by `pg_dump`) is an error. `SET LOCAL` outside an explicit `BEGIN` lasts to the end of the file, as
+  migration runners wrap each file in a transaction (issue #366).
+- `DROP SCHEMA [IF EXISTS] ... [CASCADE | RESTRICT]` is applied (PostgreSQL): `CASCADE` removes the tables,
+  views, types, domains and functions of the schema and the views elsewhere that read them, and without it a
+  schema that holds any is an error (`cannot drop schema app because other objects depend on it`) that
+  changes nothing. `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties `public`. The schema elements
+  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app`, resolving unqualified names
+  with `app` in front of the `search_path` in force, or in front of `public` when none is set (issue #366).
+- Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
+  an unqualified name resolves to the `pg_temp` relation first (issue #366).
+- `scythe snapshot` writes a live PostgreSQL schema as a deterministic DDL file usable as `schema` input, for
+  objects the migrations cannot rebuild: extensions, tables another tool creates at run time. It reads the
+  catalog directly (no `pg_dump`) in one read-only `REPEATABLE READ` transaction and writes schemas,
+  extensions, enum, domain (with collations and `NOT VALID` constraints), composite and range types, sequences
+  (with `OWNED BY` and identity options), tables (defaults, generated and identity columns, collations,
+  constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions and procedures, views, materialized
+  views and indexes, optionally with comments. Objects are written in dependency order, so a check or default
+  that calls a function, a type built on another type and a function that returns a view's rows all replay; a
+  `LANGUAGE sql` function body over a view replays because function bodies are not checked (`SET
+  check_function_bodies = false;` is written first), not because of dependency ordering; objects that wait for
+  each other are written together as soon as nothing else holds them back, with a warning, and what waits for
+  them follows in dependency order; extension members count as available while the extension is written, and
+  an extension follows the ones it requires. An index on a partitioned table is written once, on the table,
+  and a partition whose parent is not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
+  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or
+  exclusion constraint that is left out is reported as a warning, a `CHECK` a partition inherits is not
+  repeated, and a table, type, function, index or check constraint that needs a type, sequence, function or
+  extension that is not selected or is excluded is an error naming both. `--check` ignores line-ending
+  differences, shows the first differing line (expected and actual) and exits 2 when the file is stale (issue
+  #356).
+- `scythe inspect` index-health checks `SC-INS14` (invalid or not-ready index
+  left by a failed `CREATE INDEX CONCURRENTLY`), `SC-INS15` (index with no
+  recorded scan over a long enough statistics window, with
+  `unused_index_min_size_bytes` and `unused_index_min_stats_age_days` under
+  `[inspect]`) and `SC-INS16` (index that is a leading prefix of another)
+  (issue #349). `SC-INS14` skips an index a build is still creating (a row in
+  `pg_stat_progress_create_index`); `SC-INS15` skips the only valid index
+  covering a foreign key's referencing columns; `SC-INS16` compares btree
+  indexes only, requires the shorter index's `INCLUDE` columns to be held by the
+  longer one, and skips partitioned parent indexes. `SC-INS15` skips an index
+  that covers a foreign key unless another index it does not itself report
+  covers it too, so it never advises dropping the last cover. A role without
+  `pg_read_all_stats` cannot see other roles' builds, so `SC-INS14` findings
+  from such a role end with a note saying so.
+- `scythe inspect` checks the contents of live row-level security policies
+  with the predicates `scythe audit` uses: `SC-INS17` (always-true policy on a
+  write command), `SC-INS18` (reads `user_metadata`) and `SC-INS19` (uncached
+  `auth.*()` / `current_setting()` call). The predicates now live in
+  `scythe_lint::audit::policy_expr`, shared by the static `SC-RLS01`..`SC-RLS03`
+  rules (issue #350). The policies are read once for all three checks. A literal
+  compared with itself is a tautology whatever its casts (`'a'::text =
+  'a'::text`), in `SC-RLS02` too. `SC-INS17` reports a policy that no PUBLIC,
+  `anon` or `authenticated` role can reach (directly or through inherited
+  privileges) at
+  warning level instead of error. A policy whose expression cannot be parsed
+  yields one warning, not one per check.
+- `scythe inspect` runs `plpgsql_check` over PL/pgSQL functions when the extension is installed: `SC-INS20`
+  for errors, `SC-INS21` for every other level. They are skipped when the extension is absent, without a
+  finding and with a note on standard error; scythe never installs it. Configure with
+  `[inspect.plpgsql_check]` (`enabled`, `schemas`, `exclude_functions`, `extra_warnings`,
+  `performance_warnings`, `lock_timeout_ms`, `statement_timeout_ms`) (issue #352). The two timeouts (defaults
+  5 s and 60 s) bound the call on each function, so a table with a queued `ACCESS EXCLUSIVE` lock request
+  cannot hang the inspection; a function that exceeds one is reported as not checked. The extension runs once
+  per function for both checks, and a function it fails on is reported as not checked instead of dropping the
+  other functions' diagnostics. CI runs these tests against Debian PostgreSQL 16 and 17 with the extension
+  installed (`SCYTHE_REQUIRE_PLPGSQL_CHECK=1` makes a missing extension a failure). A function used by several
+  triggers is checked once and its findings name the table. The extension is called through the schema it is
+  installed in and runs under the inspecting role.
+- `scythe inspect` checks `SC-INS22` (materialized view in an API-exposed
+  schema), `SC-INS23` (foreign table in an API-exposed schema), `SC-INS24`
+  (outdated extension), `SC-INS25` (table bloat estimate, with
+  `table_bloat_min_size_bytes` and `table_bloat_min_dead_percent`), `SC-INS26`
+  (sensitive columns exposed, with `sensitive_column_patterns`) and `SC-INS27`
+  (`reg*` columns that block `pg_upgrade`) (issue #353). `SC-INS22`, `SC-INS23`
+  and `SC-INS26` count `SELECT` that `anon` or `authenticated` hold through a
+  role they inherit, or as owner (`has_table_privilege`), not only direct grants;
+  column-level grants are not considered. `SC-INS26` matches the sensitive
+  names as whole `_`-delimited words (`user_email` matches `email`,
+  `emailaddress` does not, and camelCase names are not split). A partitioned
+  table is reported once, as the parent.
+- `scythe inspect` rejects `table_bloat_min_dead_percent` above 100 and
+  `unused_index_min_stats_age_days` above 36500 when it reads `scythe.toml`
+  (issue #349, issue #353).
+- A check skipped because its extension is not installed, or because the server
+  is older than the check's `min_pg_version`, prints one note on standard error
+  (``SC-INS20, SC-INS21 skipped: the `plpgsql_check` extension is not installed
+  in the inspected database``, `SC-INS07 skipped: it needs PostgreSQL 15 or
+  later, and the server is PostgreSQL 14`). `scythe lint` prints the same notes
+  with a `scythe lint: note:` prefix. A check turned off in `[inspect]` is not
+  noted. `DbDriver::skipped_checks` returns them for library users; the JSON and
+  SARIF documents are unchanged (issue #352).
+- User checks (`[[inspect.check]]` and `extra_rules`) are validated for unknown
+  `params`, `analyzer`, `source` and `requires_extension` names when the
+  registry loads, not when a database is inspected (issue #350, issue #352).
+- `scythe migrate apply | status | baseline | verify` runs the migration files of a `[[sql]]` block
+  (its `schema` globs, in their resolved order) against PostgreSQL (issue #360). Applied files are
+  recorded in a history table (`scythe_schema_migrations`, `--table` to change it) with a SHA-256
+  checksum, the apply time and the execution time; `apply` refuses, and `verify` exits 2, when an
+  applied file changed or went missing. Each file runs in one transaction together with its history
+  row, except files with a `-- scythe:no-transaction` header or a statement PostgreSQL cannot run in
+  a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`, ...), which run statement by statement. A
+  failing statement rolls the file back and is reported with file, line and statement. A
+  session-level advisory lock, keyed by the history table, keeps concurrent runners apart
+  (`--lock-timeout`). `baseline [VERSION]` records existing files without running them, and
+  `apply --dry-run` prints the plan; neither dry run takes the lock. A non-transactional file that
+  leaves an explicit `BEGIN` open is refused instead of being rolled back at disconnect. Other engines are
+  rejected with a clear error.
+  `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
+  - The history table is resolved once to a schema-qualified name (the current schema when
+    `--table` has none), and session settings a file changes (`search_path`, role, ...) are reset
+    after each file.
+  - Statements are split on semicolons outside strings, comments, dollar-quoted bodies,
+    parentheses (`CREATE RULE ... DO ALSO (a; b)`) and `BEGIN ATOMIC ... END` function bodies.
+    Statements that cannot run in a transaction are recognized from the statement's words, so
+    comments between keywords do not matter, and now include `END`/`ABORT`, `PREPARE TRANSACTION`,
+    `REINDEX DATABASE|SYSTEM`, a bare `CLUSTER`, `DISCARD ALL`, subscriptions and
+    `ALTER DATABASE ... SET TABLESPACE`.
+  - A leading byte-order mark is removed before the header is detected and the file runs.
+  - `apply` and `verify` refuse (exit 2) a pending file that sorts before the latest applied one,
+    unless `--allow-out-of-order` is given.
+  - `status --format json` prints the plan as JSON (`human` is the default).
+  - `apply --audit` runs `scythe audit` over the pending files first and refuses (exit 2) on
+    error-severity findings; `--dry-run --audit` previews that check.
+  - PostgreSQL TLS follows the URL's `sslmode` and `sslrootcert`, as in `scythe inspect`.
+- `scythe migrate` also runs `engine = "mysql"` / `"mariadb"` and `"sqlite"` blocks (issue #360). The history
+  table has the same columns and checksums on every engine. MySQL takes a `GET_LOCK` named after the history
+  table (`--lock-timeout` is its wait) and runs every file statement by statement, since DDL commits
+  implicitly there: a failing file keeps the statements that ran before the failure and is not recorded,
+  and `apply --dry-run` says so. SQLite takes a `BEGIN EXCLUSIVE` lock for the run (`--lock-timeout` is the
+  busy timeout) and runs each file in a savepoint, so a failing file rolls back alone; a
+  `-- scythe:no-transaction` file, or one with `VACUUM`, `ATTACH`, `DETACH`, `PRAGMA foreign_keys` or
+  `PRAGMA journal_mode`, commits, runs outside the lock and takes it again. MySQL compares history versions
+  case-sensitively like the other engines. Files are split with the engine's lexer, and a `CREATE TRIGGER ...
+  BEGIN ... END` body stays one statement. `--audit` lints with the engine's dialect.
+- Every pass that reads SQL text uses the dialect-aware lexer of `scythe_core::sql_scan`, with no
+  hand-written quote or comment scanners left (issue #374). `scythe_core::sql_split::split_sql_statements`
+  splits a script into statements (text, byte range, 1-based start line and keywords) under a dialect's
+  rules, and reports a string, quoted identifier, block comment or dollar-quoted body that is never closed;
+  `scythe migrate run` splits migration files with it. `scythe_core::sql_scan::continues_word` and
+  `continues_word_char` are public. `IDENTITY(seed, step)` stripping, leading-comment skipping and the
+  `NOT NULL` search of `CREATE DOMAIN` now also skip dollar-quoted bodies, nested block comments and
+  `E'...'` strings, and the cluster-scope gate reads dollar-quoted literals of a dynamic statement too.
+- `[audit.migration]` in `scythe.toml` tells the migration rules about the server the migrations run
+  on (issues #333, #338, #339, #341). An unknown key, a value of the wrong type or a `pg_version`
+  outside 9 to 99 is a configuration error that names the key.
+  - `pg_version` (default 15) is the PostgreSQL major version. Below 11, SC-MIG25 reports every
+    non-`NULL` `ADD COLUMN ... DEFAULT`, because those versions rewrite the table whatever the
+    expression, and SC-MIG39 has nothing left to report. Below 12, SC-MIG26 reports a bare
+    `ALTER TYPE ... ADD VALUE` inside a transaction block, which PostgreSQL 11 and earlier reject, and
+    SC-MIG29 stays silent because `REINDEX CONCURRENTLY` does not exist. Below 14, SC-MIG31 stays silent
+    because `DETACH PARTITION ... CONCURRENTLY` does not exist.
+  - `lock_timeout_set_externally = true` silences SC-MIG20 for a project whose role, database or
+    connection sets `lock_timeout`.
+  - `stable_functions = [...]` adds functions to the non-volatile list that SC-MIG25 and SC-MIG39 read,
+    by name, whatever the schema and case; a qualified name (`public.tenant_slug`) matches on its
+    last segment, and an empty name, one with whitespace and one with an empty dot-separated segment
+    (`.name`, `a..b`) is an error naming the key.
+- `scythe audit --explain-locks <files>` lists the lock each DDL statement of PostgreSQL files takes,
+  what it blocks and whether it rewrites the table, without running any rule (issue #344). It reads each
+  file with the `migration_format` of its `[[sql]]` block, as the audit does, and `ADD COLUMN` without a
+  default, generated or identity clause reports no rewrite. It prints a report only: `--format` other than
+  `human`, `--severity`, `--exit-zero` and `--ignore-suppressions` are rejected. A statement the parser
+  rejects is reported on standard error with its file and line, and the exit status is non-zero, because its
+  locks are missing from the report. Findings
+  of the migration rules in `--format json` and `--format sarif` carry `lock_mode`, `lock_blocks` and
+  `table_rewrite` as `properties`, and a rule message can use `{lock}` and `{blocks}` for any statement
+  the lock table knows.
+- `--explain-locks` follows `[audit.migration] pg_version`: before PostgreSQL 11 an `ADD COLUMN` with a
+  non-`NULL` default is reported as rewriting the table, a literal default is `no rewrite` from 11 on, a stored
+  generated, identity or `serial` column always rewrites, and before PostgreSQL 12 `ATTACH PARTITION` locks the
+  parent `ACCESS EXCLUSIVE`.
+- MySQL and MariaDB connections (`scythe inspect`, `schema-diff`, `migrate`) support TLS through rustls: a URL
+  with `require_ssl=true` (and `verify_ca` / `verify_identity`) encrypts the connection and fails when the
+  server does not offer TLS, instead of being sent in plain text.
+
+### Changed
+
+- Updated `rusqlite` to 0.44.
+- The messages of SC-MIG01, SC-MIG02, SC-MIG03, SC-MIG33 and SC-MIG34 name the lock the statement takes
+  and what it blocks, and those of SC-MIG09, SC-MIG14, SC-MIG15, SC-MIG24, SC-MIG25, SC-MIG37 and
+  SC-MIG39 read it from the lock table instead of repeating `ACCESS EXCLUSIVE`; SC-MIG26's message
+  has a `{problem}` placeholder for its two cases.
+- The volatile and non-volatile function lists of SC-MIG25 and SC-MIG39 are built into the
+  `volatile_default_table_rewrite` matcher, one source for both rules. `functions` and
+  `non_volatile_functions` in a rule's `matcher_args` are now optional and replace the built-in list
+  when set; a rule that sets `functions` to an empty list or a non-list is still rejected.
+- `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
+  emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
+  those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.
+- New public items: `scythe_core::maintenance` (`MaintenanceKind`,
+  `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
+  `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
+  `scythe_lint::SuppressionSet::from_statement_starts`,
+  `scythe_lint::SuppressionSet::parse_with_dialect` and
+  `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
+  changed: `SuppressionSet::parse` keeps taking only the SQL text (it reads comments and strings
+  by PostgreSQL's rules).
+- `schema` globs are read in natural order: runs of digits compare by value, so `2_init.sql` precedes
+  `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
+  numbers of different lengths. The entries of the `schema` list are still processed in list order, each
+  expanded and sorted on its own (issue #358).
+- Generated parameter names change in two cases. A placeholder that is a direct argument of a
+  function compared with a column (`lower($1::text) = email`) is now named after the column
+  (`email`) instead of `p1`; a placeholder compared with a literal, or with no column at all
+  (`$1::text = 'x'`, `'a' = ANY($1::text[])`, `'a' IN ($1)`, `CASE 'x' WHEN $1 ...`), is named
+  `p<N>` instead of `unknown` / `unknowns`. Regenerate and update call sites that use keyword
+  arguments or typed parameter names (issue #323).
+- A placeholder used in several positions is nullable if any use accepts NULL, regardless of which
+  use comes first. `a = $1 OR b IS NOT DISTINCT FROM $1` now yields a nullable parameter in both
+  orders.
+- A placeholder written to a `NOT NULL` column stays non-nullable even when another use of it
+  (`col IS NOT DISTINCT FROM $1`) accepts NULL. This holds for the placeholder itself and for one
+  nested in parentheses, casts, operators and ordinary functions (`lower($1)`, `$1 || '@x'`), where
+  a NULL input makes the written value NULL. It stops at the functions that can turn a NULL into a
+  value, matched on the last part of the name (`pg_catalog.coalesce` too): `COALESCE`, `IFNULL`,
+  `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`, `LEAST`, `IF`, `IIF`,
+  `DECODE`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CAT` and the `JSON[B]_BUILD_OBJECT`,
+  `JSON[B]_BUILD_ARRAY`, `JSON_OBJECT` and `JSON_ARRAY` builders; at `CASE`, `AND` / `OR`, the
+  second argument of `NULLIF` and subqueries (`SET email = COALESCE($1, email)`). The function list
+  is explicit, not exhaustive: any other function is taken to return NULL for a NULL argument.
+  Nullability follows PostgreSQL semantics in every dialect; MySQL, SQLite, SQL Server, Oracle and
+  Snowflake functions that differ (`CONCAT` returning NULL in MySQL, say) are not modelled.
+  A placeholder in the condition of a `CASE` (`CASE WHEN $1::int > 0 THEN $2 ...`) is not the
+  written value, so it keeps its own name and type instead of the target column's.
+- A placeholder written to a nullable column by `UPDATE ... SET` or `ON CONFLICT DO UPDATE SET`
+  (`UPDATE users SET nickname = $1`) is nullable, as it already was in `INSERT`; it was typed
+  non-nullable. Regenerate and update call sites that passed a non-optional value.
+- A placeholder inside `TRIM(...)`, `SUBSTRING(...)`, `CEIL(...)` and `FLOOR(...)` in a written
+  position (`INSERT ... VALUES (..., trim(lower($1)))`, `SET email = trim(lower($1))`) is bound and
+  typed from the target column at any nesting depth; it used to be reported as `UNBOUND_PLACEHOLDER`.
+- In `INSERT INTO t (a) SELECT $1 ... WHERE b = $1` the target column gives the parameter its name
+  and type (`a`), wherever the placeholder is reused. An explicit cast on the projected placeholder
+  (`$1::bigint`) wins over the target column's type; a cast on a reuse in the `WHERE` clause
+  (`WHERE b = $1::bigint`) does not. Regenerate if you relied on the reuse naming it.
+- `?` is a placeholder in every dialect but PostgreSQL, so `LIKE ?||'%'` and `c = ?-1` in MySQL,
+  SQLite, Snowflake, Oracle and SQL Server bind one parameter followed by an operator. In
+  PostgreSQL, `?|`, `?&`, `?-`, `?-|`, `?||` and `@?` stay operators and `?` is never a placeholder.
+  Every code generator for a MySQL, SQLite, SQL Server, Oracle or Snowflake engine rewrites the
+  placeholders under that dialect, so the rewrite and the `?` count check always agree. DuckDB and
+  Redshift follow the PostgreSQL rules: write their placeholders as `$N`.
+- A numbered (`?1`) or named (`:name`, `$name`) placeholder is rejected with `TYPE_MISMATCH` and the
+  message `unsupported placeholder "<spelling>": named placeholders are not supported; use $N
+  (PostgreSQL) or ? (MySQL/SQLite) instead`.
+- A statement that mixes `$N` and bare `?` placeholders, or uses a spelling scythe cannot number
+  (`?1`, `:name`) in a clause the analyzer does not walk (`GROUP BY`), is rejected with
+  `TYPE_MISMATCH` instead of generating a call with the wrong number of arguments.
+- `generate --strict` also runs the duplicate-`@name` rule (`SC-C03`) before writing, and still
+  reports the findings collected from earlier blocks when a later block fails analysis (exit 1).
+- The code generators check that the bare `?` count they bind equals the analyzer's parameter count
+  under the engine's own SQL dialect (a `?` in a MySQL backtick identifier or `#` comment is not a
+  placeholder), and no longer skip the check for a query without parameters.
+- The `UNRESOLVED_TYPE` hint for an untyped MySQL `?` suggests `CAST(? AS CHAR)`.
+- Generated parameter names change for a placeholder compared with a function call, in both operand
+  orders. A function with exactly one column argument names the parameter after that column, looking
+  through parentheses and casts: `lower(email) = $1`, `$1 = lower(email)`, `(lower(email)) = $1` and
+  `lower(email)::text = $1` are all `email`. Only the type-preserving text functions `lower`,
+  `upper`, `trim`, `btrim`, `ltrim`, `rtrim`, `unaccent`, `lcase` and `ucase` name the parameter,
+  also through nested calls of them (`lower(trim(email))` is `email`); any other function
+  (`length(email) = $1`), and one with no column argument or several (`concat(name, email) = $1`),
+  names it `p<N>`, and an aggregate against a bound keeps its prefix
+  (`count(*) > $1` is `min_count`). Regenerate and update call sites that use keyword arguments.
+  A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
+  types a bare projected `SELECT $N`.
+- A column a correlated subquery does not have resolves against the enclosing queries, innermost
+  first, so `EXISTS (SELECT 1 WHERE b.id = $1)` and a correlated scalar subquery in a projection type
+  `$1`. A qualifier that names a source of the subquery, or an unqualified name when a source has
+  untyped columns, ends the search. A derived table sees the queries around it and, when `LATERAL`,
+  the `FROM` sources before it; `-- @type $N` reaches placeholders inside derived tables.
+  `ROW(a, b) < ROW($1, $2)` binds pairwise like the tuple form; `make_interval(days => ($1))` binds.
+- An error inside a subquery (an unknown table in `EXISTS (SELECT ... FROM missing)`, say) is
+  returned with its own error code instead of being dropped.
+- A placeholder inside `COALESCE($1, col)` is nullable: the expression exists to accept NULL. It was
+  typed non-null, so callers could not pass the NULL the query is written for.
+- A projected `col ~ 'x'`, `!~`, `~*` and `!~*` is `bool` (nullable when an operand is) instead of
+  the type of its left operand; `RLIKE` and `SIMILAR TO` project as `bool` instead of failing with an
+  unresolved type.
+- `scythe check` and `scythe audit` now report a parameter whose type cannot be inferred as an
+  `UNRESOLVED_TYPE` analysis failure (`SC-PARSE02`); previously only `generate` rejected it, and
+  `check` passed queries that `generate` then failed on.
+- `scythe check` reports an unbound placeholder as an `UNBOUND_PLACEHOLDER` analysis failure
+  (`SC-PARSE02`) instead of an `SC-S07` finding. `SC-S07` (`unbound-sql-param`) keeps its id as a
+  backstop and now reads placeholders from the parsed statement instead of scanning the SQL text.
+- `SC-S04` (`unused-params`) reads placeholders from the parsed statement too, so `$N` inside a
+  string literal, a dollar-quoted string or a comment no longer counts as a reference.
+- `IS [NOT] DISTINCT FROM` projects a non-null `bool`.
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
+  `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
+  with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
+  `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` of a missing object are still ignored.
+- `typescript-pg`: with `bigint = "number"` or `"bigint"`, the generated file no
+  longer registers `setTypeParser` when it is imported. It exports
+  `registerScytheTypeParsers(types)` instead, and `bigint = "number"` now
+  converts `int8` and `int8[]` values to numbers, matching the emitted type.
+- `-- @row` is part of the `queries=` provenance fingerprint only for the
+  backends that honour it, so adding it to a query never reports drift on
+  output of a backend that ignores it.
+- `scythe generate` deletes the files an earlier `output_layout = "per_file"`
+  run wrote and this run no longer does (the shared module once nothing is
+  shared, the modules of removed query files, the single-layout `queries.ts`).
+  Only files carrying the scythe provenance header of the same backend and
+  engine are deleted, never in `node_modules` or dot directories, and nothing is
+  deleted when the run fails. Two `[[sql]]` blocks that write the same file are an
+  error naming both. Per-file module paths are relative to the static prefix of the
+  `queries` glob, so adding a query file in a sibling directory does not rename
+  existing modules. The provenance header must be complete (version, backend,
+  engine, schema) for a file to count as generated, nothing is deleted when
+  `--validate-output` fails, and output directories are compared by where they
+  resolve on disk, so `gen` and `gen/sub/..` collide.
+- `scythe check` reports (SC-PRV08) a generated per-file module that no query
+  file maps to any more, such as the one a moved query file leaves behind.
+  A per-file module's `queries=` fingerprint also covers the queries assigned to
+  it, so two query files that swap their contents report drift on both modules.
+  Cleanup compares files by where they resolve on disk, so a module another target
+  wrote under a different spelling of its directory is kept.
+- `typescript-pg` and `typescript-kysely` export the composite `encode<Name>`
+  function, so a per-file query module can import it from `_common.ts`.
+- `typescript-pg` with `zod_parse = true` binds a parameter named `z` as `z_`, so
+  it cannot shadow the Zod import; turning `zod_parse` off again undoes that
+  reservation (a reservation the manifest brought stays). A rejected option update,
+  such as `row_type = "interface"` while `zod_parse` is on, changes nothing, and
+  `row_type = "interface"` with `zod_parse = false` in one update is accepted.
+- `zod_parse` validates a row's scalar, array and nullable columns only: the
+  elements of a nested `json_agg(...)` array, a `row_to_json(...)` object and a
+  composite column are typed with `z.custom<T>()` and are not checked at runtime.
+- `-- @row` rejects names TypeScript cannot declare a type under (`class`,
+  `string`, ...), contextual keywords (`async`, `type`, ...) and the global types the
+  generated signatures use (`Promise`, `Array`, `Record`, ...) with an error naming the
+  query, and names the generated module
+  already imports or declares (`PoolClient` with `typescript-pg`). A named row
+  that shares its name with a composite type, or whose `row_type = "zod"` schema
+  (`<row>Schema`) shares it with a query function, fails generation with an error
+  naming both declarations.
+- `typescript-pg`: a placeholder that is both compared and used as a row count
+  (`WHERE id >= $1 LIMIT $1`) keeps its int8 type instead of becoming `number`;
+  a PostgreSQL `E'...'` string with an escaped quote no longer hides a later
+  `LIMIT $N` from that detection. `LIMIT CAST($1 AS bigint)` is typed like
+  `LIMIT $1::bigint`, and an identifier such as `price$1` is no longer read as a
+  placeholder, nor is a non-ASCII identifier such as `é$1`, and a `$` inside an identifier
+  (`price$tag$`) never opens a dollar quote.
+- `scythe check` rejects two targets that write the same file (such as `_common.ts`)
+  with the error `scythe generate` gives, instead of passing on a clean checkout.
+- `output_layout = "per_file"` no longer mistakes the contents of a multi-line SQL
+  literal, or a non-ASCII enum name such as `État`, for imports and exports when
+  it splits modules.
+- The analyzer types `FETCH FIRST $N ROWS ONLY` like `LIMIT $N`.
+- `FETCH FIRST $N PERCENT ROWS ONLY` binds `$N` as a `float64` parameter named
+  `fetch_percent` instead of leaving it out of the generated signature.
+- `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
+  writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
+  an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
+  behind. Every target of every block is also resolved, and every destination claimed, before the
+  first file is written, so a destination clash or a misconfigured target in a later block writes
+  nothing either.
+- `-- @nonnull $N` and `-- @nonnull <param>` now apply to parameters as well as output columns,
+  overriding the inferred parameter nullability (the opt-out for a placeholder scythe types nullable).
+  A `@nonnull` target that matches no output column or parameter is an `INVALID_ANNOTATION` error;
+  it was silently ignored.
+- `@optional` rewrites a predicate only in a `WHERE`, `ON` or `HAVING` clause (or a `WHEN` inside
+  one). A predicate under `NOT`, in a select list, `ORDER BY` or `GROUP BY` is rejected with
+  `INVALID_ANNOTATION` instead of being wrapped into a different expression. An `IS DISTINCT FROM`
+  or a finished `CASE ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS
+  DISTINCT FROM c AND b = $1` and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap
+  `b = $1`.
+- `@optional` is rejected on MySQL and MariaDB with `INVALID_ANNOTATION` (`@optional is not supported on
+  mysql: its rewrite needs numbered $N placeholders, which this engine does not have`), whichever
+  placeholder style the query uses: the engine has no numbered placeholders, and reads `$1` as an
+  identifier, so the rewrite had nothing to wrap.
+- Code generation rejects `@optional`, naming the backend and the engine, on backends that bind one
+  value per declared parameter and so cannot pass the repeated placeholder: python-aiomysql,
+  python-aiosqlite, python-duckdb, python-pyodbc, the Snowflake backends, typescript/javascript-mysql2,
+  ruby-mysql2, ruby-trilogy, elixir-myxql, and on MySQL and MariaDB (plus SQLite for the R2DBC pair)
+  rust-sqlx, go-database-sql, php-pdo, java-r2dbc and kotlin-r2dbc. It works on backends with
+  numbered placeholders and on those that bind every occurrence. A query on MySQL or MariaDB never
+  reaches that check from `scythe generate`, because analysis rejects `@optional` there first; the
+  backend error is what a caller of the code generation library sees. Each backend states this through
+  `CodegenBackend::binds_each_placeholder_once`.
+- `LIMIT NULL` is treated as "no limit" for `@optional` on PostgreSQL, CockroachDB and DuckDB; every
+  other engine is not confirmed to do so and still rejects `@optional` on `LIMIT` and `OFFSET`.
+- Annotation errors (`@optional`, `@nullable`, `@nonnull`, `@json`, `@nullable_elements`) name the
+  query: `query "Name": ...`.
+- SQL for MySQL and SQL Server backends is cleaned with the engine's lexer, so MySQL `#` comments are
+  stripped and a backslash escapes a quote inside a MySQL literal.
+- The generated SQL of every backend that rewrites placeholders (MySQL, SQL Server, Oracle, SQLite,
+  DuckDB and Snowflake backends, and the PostgreSQL ones) is rewritten with the same lexer, so a `?`
+  inside a MySQL backtick identifier, a SQL Server `[bracketed]` identifier, or a string with a
+  backslash-escaped quote (`'it\'s ?'`) is no longer taken for a placeholder, which shifted every later
+  parameter. `scythe_codegen`'s dialect-blind `rewrite_pg_placeholders` is replaced by
+  `rewrite_placeholders(sql, dialect, formatter)`.
+- A backslash also escapes a quote inside a Snowflake string literal and inside a MySQL/MariaDB
+  `"..."` string, so neither ends the literal early.
+- `-- @optional $N` selects a parameter by position, like `@nullable $N`.
+- `-- @json` without `= <Type>` is an `INVALID_ANNOTATION` error, and a `@json` type that is not a
+  type name (`Foo Bar`, `Foo<`, `Foo<>`, empty) is rejected, for an output column and for a parameter alike,
+  when the annotation is parsed, instead of reaching the generated code. A type name is written as the
+  target language spells it and emitted as written: identifiers joined by `.` or `::`, optional generic
+  arguments and `[]` array markers (`Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`,
+  `Item[]`, `[]Item`); `json_typed<...>` resolves such a name verbatim instead of failing as an unknown type.
+- `-- @nonnull` and `-- @optional` on the same parameter is an `INVALID_ANNOTATION` error; `@optional`
+  used to win silently.
+- `@optional` wraps a cast written with several words or arguments (`double precision`,
+  `timestamp(3) with time zone`, `varchar(20)`, `int[]`) as a whole, and types the `IS NULL` guard
+  of an array parameter by its element type.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT`,
+  clause keyword, `WHERE`, `JOIN` or `ON`, so a later `WHERE b = $1` or `JOIN ... ON c = $1` is still
+  wrapped.
+- A backslash escapes a quote inside a PostgreSQL `E'...'` literal, so the scanner no longer ends
+  the literal early.
+- A parameter is now inferred nullable, with no annotation, when it is the whole value of
+  `SET col = $N` or `ON CONFLICT ... DO UPDATE SET col = $N` for a nullable column, so the column can be
+  set to NULL, and when the query tests it with `$N IS NULL` or `$N IS NOT NULL`, including the
+  hand-written `($1::text IS NULL OR email = $1::text)` filter (issue #320). This changes the generated
+  signature of such queries (`string` becomes `string | null`, `String` becomes `Option<String>`, and so
+  on): regenerate your code and update the call sites that pass these parameters.
+- `@optional` is validated at analysis time. A parameter with no occurrence in a placement scythe can
+  rewrite (`col <op> $N`, `col <op> ANY($N)`, a row value `(a, b) <op> ($N, ...)`, an existing
+  `$N IS NULL OR ...` guard, or `LIMIT` / `OFFSET` on PostgreSQL and CockroachDB) is an
+  `INVALID_ANNOTATION` error instead of a nullable parameter over unchanged SQL, and so is any single
+  occurrence of an `@optional` parameter that none of those covers (`WHERE a > $1 AND b BETWEEN $1 AND
+  now()`). This now rejects `@optional` on `BETWEEN`, `IN (...)`, expressions, `SET` assignments, a
+  predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, and `?`
+  placeholders, and on `LIMIT` / `OFFSET` for engines where `LIMIT NULL` does not mean "no limit"
+  (issue #319). SQL Server `@pN` and Oracle `:N` placeholders are converted to `$N` when the query
+  is parsed, so `@optional` applies to them.
+- `@optional` now also guards `col = ANY($N::int[])` (and `ALL`, `SOME`), row-value comparisons, and
+  `[NOT] LIKE` / `[NOT] ILIKE` regardless of case (including `name ILIKE '%' || $1 || '%'`), and matches
+  operands that are qualified, function calls or cast, with or without spaces around `::`
+  (`lower(email) = $1`, `created_at :: date = $1`), and quoted as `"a"` everywhere, `` `a` `` and
+  `[a]` (issue #319). Only a `$N IS NULL OR ...` disjunction counts as a hand-written guard, and only for
+  its own arm: `$N IS NOT NULL` guards nothing, so `($1 IS NULL OR a = $1) AND b = $1` still wraps
+  `b = $1`. The rewrite reads SQL through the shared dialect-aware lexer, so string literals,
+  dollar-quoted bodies and comments (`#` on MySQL) are never read as predicates.
+- `@nullable` or `@json` with a name that is neither an output column nor a parameter is an
+  `INVALID_ANNOTATION` error; it was silently ignored.
+- `@json` on a parameter that is not `json`/`jsonb` is an `INVALID_ANNOTATION` error.
+- `AnalyzedQuery.optional_params` lists the final parameter names, so a duplicated name selected by
+  `@optional` (`id` for `a.id = $1 OR b.id = $2`) appears as `id_1`, `id_2`.
+- **Breaking (`@optional`)**: placement is checked on the parsed statement against an allowlist of positions
+  where a NULL argument can only add rows (issue #369), replacing the earlier text heuristics. Accepted: a
+  condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it has no `HAVING`, or of the
+  `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with `AND`, `OR`, parentheses and an even
+  number of `NOT`s (in an `UPDATE`, `DELETE` or `INSERT ... SELECT` a NULL argument skips the filter and
+  changes, deletes or copies every row unless another condition limits it); the `ON` of an `INNER JOIN` of a
+  `SELECT` without `HAVING` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a subquery
+  reached through `EXISTS`, `IN` or `ANY` only. A scalar function around the placeholder (`lower(tag) =
+  lower($1)`) is accepted, and so is `EXISTS (... LIMIT n)` for a positive integer `n`. Every other placement
+  is rejected with `INVALID_ANNOTATION` naming it: under an odd number of `NOT`s, `NOT EXISTS`, `NOT IN`,
+  `<op> ALL`, a scalar subquery, a derived table, a CTE body, a `UNION`/`INTERSECT`/`EXCEPT` operand, an outer
+  join's `ON`, a `CASE`, a predicate inside a function argument, `$1 IS NOT NULL` (only `$1 IS NULL` guards),
+  a select list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `RETURNING`, the `WHERE` or `ON` of a `SELECT` that
+  has a `HAVING`, or a subquery with grouping, `HAVING`, a function call in its select list (an `EXISTS`
+  subquery may call one), `DISTINCT ON` or a `LIMIT` other than that of `EXISTS`. Derived tables, CTEs and set
+  operands used to be accepted and rewritten, and an `EXCEPT` right operand or a `LEFT JOIN ... ON t.k = $1
+  WHERE t.x IS NULL` anti-join was rewritten into a filter that inverts for NULL: the generated code returned
+  wrong rows with no error. To skip a filter in a rejected placement, write the `$1 IS NULL OR ...` guard
+  yourself on an accepted condition. An `IS DISTINCT FROM` or a finished `CASE ... END` earlier in the same
+  `WHERE` does not hide the clause: `WHERE a IS DISTINCT FROM c AND b = $1` and `WHERE CASE WHEN x THEN 1 ELSE
+  0 END = 1 AND b = $1` still wrap `b = $1`.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
+  clause keyword, so a later `WHERE b = $1` is still wrapped.
+- `LintContext` has a new `file` field, so code that builds it with a struct literal must use
+  `LintContext::new(...)` (and `with_file`) instead.
+- `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
+  `with_migration_transaction` and `for_dialect` instead of a struct literal.
+- SC-MIG20, SC-MIG22, SC-MIG23, SC-MIG26, SC-MIG27 and SC-MIG36 need the per-file context and fire only under
+  `scythe audit`, not `scythe lint`. SC-MIG24, SC-MIG33, SC-MIG34, SC-MIG37 and SC-MIG39 also fire under
+  `scythe lint`, without the file facts; SC-MIG35 judges every statement there.
+- A plain `TRUNCATE` is now reported by SC-MIG33; the built-in rule count is 82 (25 lint, 57 audit).
+- On PostgreSQL, dropping a table, view, type or domain that a view reads, without `CASCADE`, is now a syntax
+  error naming the dependent views and leaves the catalog unchanged; before, the drop went through and the
+  view stayed behind (issue #365).
+- A `DROP` of several names (`DROP TABLE a, b`, `DROP FUNCTION f(int), g(text)`) checks every name before
+  removing any, so a refused or failing one changes nothing. `DROP FUNCTION f` of a name with several
+  overloads is an error (`function name "f" is not unique`) instead of removing all of them (issue #365).
+- `CREATE OR REPLACE FUNCTION` that changes the return type of the overload it replaces is an error on
+  PostgreSQL (`cannot change return type of existing function`), as in PostgreSQL; return types are compared
+  by the same type identity as arguments, so `varchar(10)`, `varchar` and `character varying` are one return
+  type. Other dialects (`CREATE OR ALTER`, `OR REPLACE`) replace the function whatever it now returns
+  (issue #373).
+- `Function` is `#[non_exhaustive]` and its fields are private, as it carries identities derived from them:
+  read it through `Function::arguments()` and `Function::return_type()` (issue #373).
+- `CREATE SCHEMA` elements (`CREATE SCHEMA app CREATE TABLE ...`) are replayed on PostgreSQL only; other
+  dialects create the schema and do not replay the statements written inside it, and lex the statement by their
+  own rules (issue #366).
+- `scythe inspect` runs every check in its own read-only transaction
+  (`BEGIN READ ONLY` on PostgreSQL, `START TRANSACTION READ ONLY` on
+  MySQL and MariaDB) and makes the session read-only
+  (`default_transaction_read_only = on`, `SET SESSION TRANSACTION READ ONLY`), so
+  the server refuses a write from any check, built-in or user-defined. Functions
+  with effects outside the transaction, such as `pg_terminate_backend()` or
+  `GET_LOCK()`, are not blocked. On MySQL and MariaDB a check's SQL runs as a
+  prepared statement, which takes one statement, so a check that chains
+  `COMMIT` and a write after its query is rejected instead of leaving the
+  read-only transaction (issue #352).
+- `SC-INS01` counts an index as covering a foreign key only when it is valid, is
+  not partial, is a btree or hash index, and the foreign-key columns are its
+  first key columns, in any order: an index on `(b, a)` covers `(a, b)`, a
+  column held only in `INCLUDE` does not, and neither does an invalid index, a
+  partial index or a BRIN, GiST or GIN index. Only btree and hash indexes are
+  recognised: a `btree_gist` or `btree_gin` index that supports equality
+  lookups does not count. `SC-INS15` applies the same rule
+  to the index it might report and to the indexes that could stand in as the
+  cover (issue #349).
+- `SC-INS10` names the schema the table is in instead of `public`, and reports a
+  partitioned table once, as the parent. `SC-INS01` does the same for a
+  partitioned table with a foreign key and no index.
+- `SC-INS03` compares indexes by their catalog definition (columns, operator
+  classes, collations, sort options, expressions, predicate, `INCLUDE` columns
+  and storage options) instead of by the text of `CREATE INDEX`, so indexes whose
+  names need quoting are compared too.
+- `SC-INS12` no longer reports hash-partitioned tables: PostgreSQL does not
+  allow a default partition on one.
+- `scythe inspect` exits 1 with the error when `[inspect]` in `scythe.toml` does
+  not parse (an unknown key, an out-of-range value), instead of printing a
+  warning and running with the defaults; `scythe lint` prints the same error as
+  a warning on standard error and skips the live inspection, without
+  connecting, instead of dropping the error and inspecting with the defaults.
+- Every message of the PostgreSQL checks that shows SQL quotes the objects in it
+  (`"Order Items"`, `"open write"`, `"uuid-ossp"`), through `qualified_*` /
+  `quoted_*` result columns. The remediation text of a check is written for the
+  rule, not a finding: `scythe inspect --explain <ID>` prints it with its
+  `{placeholders}` unfilled. `SC-INS08` shows the identity
+  arguments of the function, which `ALTER FUNCTION` accepts (issue #347).
+- `SC-INS07` treats `security_invoker` as on for `true`, `on`, `1`, `yes` and `t`
+  in any case, as PostgreSQL's boolean reloption parser does (issue #347).
+- `SC-RLS02` and `SC-INS17` treat a literal compared with itself as a tautology
+  whatever its casts (`'a'::text = 'a'::text`), and `SC-RLS03` / `SC-INS19`
+  find an uncached `auth.*()` or `current_setting()` call inside `ANY` / `ALL`,
+  `LIKE` / `ILIKE`, `CASE` and array constructors as well (issue #350).
+- `SC-INS17` judges a policy's roles by `pg_has_role(..., 'USAGE')`: a role
+  `anon` or `authenticated` is a member of without inheriting its privileges no
+  longer makes the policy reachable (issue #350).
+- `[inspect]`, `[inspect.plpgsql_check]` and every check definition reject a key
+  they do not define, naming it, and an ID in `[inspect.severity_overrides]`
+  that matches no check is an error naming it, instead of both being ignored
+  (issue #349).
+- Library API: `CheckRegistry::apply_severity_overrides` returns a `Result`,
+  `DbDriver` gains the provided method `skipped_checks`, and `InspectError` is
+  `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
+- `SC-INS15` says the index has not been scanned "since at least" the start of
+  statistics, and `SC-INS24` says the installed version differs from the
+  default version, instead of implying an order (issue #349, issue #353).
+
+- The `require_lock_timeout` matcher is reserved for the built-in SC-MIG20 rule and rejected in user rules.
+- An inspect check that lists a non-PostgreSQL engine and selects a `finding_severity` column is rejected when
+  checks load, because only the PostgreSQL driver honours that column.
+
+### Removed
+
+- `PostgresDriver::set_api_schemas`: nothing used it. Pass the schemas through
+  `PostgresDriver::set_settings` with an `InspectSettings` whose `api_schemas`
+  is set (issue #353).
+
+### Fixed
+
+- `scythe migrate` checksums no longer change with a byte-order mark, CRLF line endings, edits above the up marker
+  or a changed marker option: a dbmate, goose or node-pg-migrate file is hashed over its trimmed up section only,
+  so an applied file is not reported as changed after a Windows save or a checkout with autocrlf.
+- `scythe migrate` refuses a PostgreSQL file with `DISCARD ALL` or `pg_advisory_unlock_all()`, which would release
+  the migration lock mid-run and let a second runner apply the same files, and it runs a goose
+  `-- +goose NO TRANSACTION` or dbmate `transaction:false` file without a transaction, as `scythe audit` already
+  assumed.
+- `scythe migrate` on SQLite keeps another runner out while a standalone file (`VACUUM`, `ATTACH`,
+  `PRAGMA foreign_keys`) runs, through an advisory lock on `<database>.scythe-lock`; the file no longer runs twice.
+- `scythe audit` finds migration section markers only where a `--` comment opens a line outside strings, block
+  comments and dollar-quoted bodies, so a `-- migrate:down` inside a function body no longer splits the file, and
+  it lexes only the statement of a parsed `CREATE PROCEDURE` instead of the whole file for every rule.
+- The conformance executor no longer drops code on a T-SQL `GO /* a */ <statement> /* b */` line, treats
+  `GO /* multi-line` as a separator and rejects `GO 5 -- x` as a counted `GO`; a MySQL routine or event body stays
+  one statement instead of being rejected.
+- `CREATE OR REPLACE TRIGGER` and `CREATE DEFINER = <user> TRIGGER` (quoted, `user@host`, `CURRENT_USER`,
+  `CURRENT_USER()`) keep their `BEGIN ... END` body whole in the statement splitter, and so does a MySQL or
+  MariaDB `CREATE [DEFINER = ...] PROCEDURE`, `FUNCTION` or `EVENT` body (labels, nested `BEGIN`, `END IF`,
+  `END LOOP`, `END WHILE`, `END REPEAT` and `END CASE` included); they were cut at the first inner `;`.
+  `CREATE FUNCTION ... RETURN <expr>` without a `BEGIN` still splits normally.
+- `-- @optional` treats a typed or prefixed literal (`DATE '...'`, `TIMESTAMP [WITH[OUT] TIME ZONE] '...'`,
+  `INTERVAL '...'`, `E'..'`, `N'..'`, `X'..'`, `B'..'`, `U&'..'`) as one operand instead of wrapping the
+  type word alone, which emitted `(... = DATE) '2024-01-01'`. A match directly followed by a string literal
+  is no longer rewritten, so it is reported as unguarded.
+- A `-- @json` type or an `-- @include` chain nested far deeper than the limits (64 generic levels, 16
+  include levels) is rejected with the usual error instead of overflowing the stack and aborting scythe.
+- Oracle `q'[...]'`, `q'{...}'`, `q'(...)'`, `q'<...>'` and `q'!...!'` literals are lexed as one string, so a
+  `;`, `--` or `'` inside one no longer splits a statement, opens a comment or reports an unterminated string.
+- A T-SQL schema with `GO` batch-separator lines loads (`generate`, `check`, `lint`): a line holding only `GO`
+  (any case, optionally with a trailing comment, not inside a string or block comment) ends the statement
+  before it instead of failing to parse.
+- The conformance suite's MySQL, SQL Server and Oracle drivers no longer send a truncated statement for a schema
+  they cannot split at `;`. SQL Server schemas are split into batches at lines holding only `GO` (not inside a
+  block comment or multi-line string; `GO <count>` is an error); a MySQL `DELIMITER` directive, a MySQL
+  `CREATE [DEFINER = ...] PROCEDURE`, `FUNCTION` or `EVENT`, a T-SQL `CREATE [OR ALTER] PROCEDURE`, `FUNCTION`
+  or `TRIGGER` and an Oracle PL/SQL unit (`CREATE [OR REPLACE] PROCEDURE`, `FUNCTION`, `PACKAGE`, `TRIGGER`,
+  `TYPE BODY`, `DECLARE` and `BEGIN` blocks) fail with an error naming the line, since those drivers run plain
+  DDL and DML only. The SQL Server driver builds with `--features mssql` again (two `mod tests` blocks clashed).
+- `split_sql_statements` keeps a MySQL trigger body whole when it holds `IF ... END IF`, `LOOP`, `WHILE` or
+  `REPEAT` blocks, a `CASE` statement or a nested `BEGIN ... END`; `END IF` and the like no longer close the
+  trigger early.
+- `scythe audit` lock model: `SC-MIG20` no longer asks for a `lock_timeout` before statements that take only
+  `SHARE UPDATE EXCLUSIVE` (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`, the other `CONCURRENTLY` forms),
+  which hold up no read or write. `CREATE TABLE ... REFERENCES`, `ADD COLUMN ... REFERENCES` and `CREATE TABLE
+  ... PARTITION OF` now lock the referenced table or the parent, `REINDEX TABLE` lists its `SHARE` lock on the
+  table, and the `--explain-locks` rewrite column for `ADD COLUMN ... DEFAULT` uses the volatility SC-MIG25
+  reports (`now()`, `lower('x')` and literal arithmetic never rewrite; `random()` always does; an unlisted
+  function is `depends`). `SC-MIG30` leaves `REFRESH MATERIALIZED VIEW ... WITH NO DATA` alone, a finding's lock
+  properties leave out a table the file created, and the `{type}` of `SC-MIG26` is the same name for both of its
+  problems.
+- The PostgreSQL operators `?`, `?|`, `?&`, `@>`, `<@`, `@?` and `@@` infer `bool` in a projection and
+  inside `CASE` branches, not `json`, and their placeholders are typed from the operator: `?` text, `?|` and
+  `?&` text array, `@>` and `<@` jsonb (or the array type of the other operand), `@?` and `@@` text, in
+  `WHERE` and in a projection (issue #394).
+- A `pg_catalog.`-qualified built-in function (`pg_catalog.set_config`, `pg_catalog.current_setting`,
+  `pg_catalog.lower`) is typed like the unqualified call.
+- A `pg_catalog.`-qualified aggregate (`pg_catalog.count(*)`) is an aggregate in a scalar subquery and
+  against a `HAVING` bound (`min_count`), as the unqualified call is.
+- `@>` and `<@` bind a placeholder as json only opposite a json operand, and as the array type opposite an
+  array; opposite a range, hstore, ltree or geometric operand it is left for a cast or `@type`. A jsonb
+  predicate operator binds only a bare, cast or parenthesized placeholder, not one inside a function call
+  (`attrs @> jsonb_build_object('id', $1)`, `body @@ to_tsquery('english', $2)`).
+- `-- @optional` no longer rewrites `attrs ? key_col = $1` as `attrs ? ($1 IS NULL OR key_col = $1)`: the
+  predicate after a `?`, `@` or `#` operator is an operand of it.
+- `current_setting(name, false)` is non-nullable: only a `missing_ok` that is not the literal `false` makes it
+  nullable.
+- `scythe check --database-url` no longer reports SC-VER03 or SC-VER05 for a
+  parameter with `-- @nullable_elements` (`array<nullable<int32>>`): the server never reports whether array
+  elements may be NULL, so array parameters and result columns are compared by element type only (issue #395).
+- SC-PRV10 no longer fires on a fragment library: a query file of `-- @fragment` definitions, blank lines and
+  plain comments. A fragment file that also holds unannotated SQL, a commented-out query or a mistyped
+  annotation (`--name: Foo`) is still reported (issue #396).
+- The schema drift check leaves out scythe's own migration history table (`scythe_schema_migrations`), so
+  SC-DRF02 no longer reports it without an `ignore_objects` entry. A history table created with
+  `migrate --table <name>`, or adopted with `migrate baseline --from`, is not known to `check`: list it
+  under `[check] ignore_objects` (issue #401). `scythe snapshot` leaves the history table out as well.
+- A correlated column inside `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` resolves against the enclosing
+  query, and an unknown column in such a subquery is reported as `UNKNOWN_COLUMN` instead of being dropped
+  without an error.
+- `@variants` combinations that differ in the enum types or nested structs they need are rejected like a
+  column difference, instead of generating code that defines only the first combination's.
+- `SC-MIG35` (`prefer-robust-stmts`) no longer flags `CREATE TEMP TABLE` or `CREATE TEMPORARY SEQUENCE` without
+  `IF NOT EXISTS`: a temporary object does not outlive its session, so a retry cannot find it.
+- A `DO E'...'` escape-string body is recognised as a maintenance statement (`SC-PARSE04` in audit, skipped in
+  schema loading), and a maintenance statement behind a nested block comment
+  (`/* a /* b */ c */ REINDEX ...`) is skipped in schema loading instead of failing it. In `scythe lint`, an
+  inline `-- scythe-audit: ignore[...]` annotation inside a multi-line query no longer suppresses findings;
+  it attaches only in front of the query's first line.
+- Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
+  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
+  so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment
+  before a `CREATE SCHEMA` or `CREATE DOMAIN` statement is skipped.
+- Placeholders in `count(*) FILTER (WHERE ...)`, `IS [NOT] DISTINCT FROM`, named function arguments
+  (`make_interval(days => $1)`), `ORDER BY` expressions and `IS [NOT] TRUE / FALSE / UNKNOWN` were
+  silently dropped from the generated signature. They are now bound (issue #310).
+- `generate` fails with `UNBOUND_PLACEHOLDER` when any `$N` or `?` placeholder in a query is not
+  bound to a generated parameter, instead of writing code that fails at runtime with a bind-count
+  mismatch (issue #310).
+- A parameter compared with a literal after a cast (`$1::text = 'x'`) is named `p<N>` instead of
+  `unknown`, and a placeholder inside a function call (`lower($1::text) = email`) is named after
+  the compared column (issue #323).
+- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
+  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
+  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
+  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
+  joins inside subqueries and CTEs, and the joins of a MySQL multi-table `UPDATE a JOIN b ON ... SET`
+  and `DELETE t1 FROM t1 JOIN t2 ON ...`. Join conditions are only searched for placeholders:
+  comparing columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type
+  error, as before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a
+  placeholder: the `match_condition` of an `ASOF JOIN` and the operand of `CROSS APPLY` and
+  `OUTER APPLY`.
+- A bare `?` placeholder is numbered by where it is written in the query. It was numbered in the
+  order the analyzer visited the query, so a `?` in a derived table (`FROM (SELECT ... ?) s`) was
+  numbered before one in the select list or in an `ON` condition written ahead of it, and the
+  generated parameters swapped names and types. Code generation now checks that the
+  number of `?` it binds equals the number of parameters the analyzer numbered, and a disagreement
+  is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
+- A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
+  did outside one.
+- Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
+  (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
+  name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
+  `UPDATE` target (MySQL's `UPDATE users u JOIN posts p ...`), resolve (issue #309). `RETURNING c.*` over an
+  outer-joined source stays nullable, and on PostgreSQL a whole-row reference (`SET payload = s FROM users s`)
+  is accepted unless the name is also a column. Bare `?` placeholders in the join conditions of a MySQL
+  `UPDATE` target bind before `SET` and `WHERE`, and a qualified `SET` target (`SET p.title = ?`) takes its
+  placeholder's type from the relation it names.
+- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL;
+  comments between the two words are fine, as they are before the identity options),
+  the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
+  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
+  it keeps the ordinary default of a non-identity column), and `;` inside a `$_$` dollar-quoted body no
+  longer splits a statement. A `$` inside an identifier (`a$$tag$`, `c$1`) never opens a dollar quote
+  (issue #355).
+- Schema files that hold both directions of a migration contribute only the "up" part: everything after a
+  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
+  comment, string or dollar-quoted body, whose tag may hold non-ASCII letters, is not a directive, and psql
+  client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
+  empty the catalog.
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
+  PostgreSQL an unqualified name resolves through the `search_path` in force when one is set (by a `SET`
+  in the file, `RESET` clears it), otherwise to `public` and then to the schema that sorts first, and a name
+  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
+  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
+  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
+  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
+  existing relation of its schema, in either spelling, is an error (a table of another schema with that
+  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
+- `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
+  instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
+- `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the
+  default schema.
+- A whole-row reference in an `UPDATE` or `ON CONFLICT ... DO UPDATE` assignment names an aliased relation
+  by its alias only, and on PostgreSQL `excluded` is accepted as a whole row (`SET payload = excluded`).
+- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too (including
+  `java-r2dbc` and `ruby-tiny-tds`): a `$` after an identifier character neither opens a dollar quote nor
+  starts a `$N` placeholder.
+- A qualified `SET` target names a relation of the statement by its alias or table name, with or without the
+  schema (`SET p.title`, `SET posts.title`, `SET db.posts.title`), and a qualifier that names none is an
+  `UNKNOWN_COLUMN` error. A quoted column in a `SET` target keeps its case (`SET "createdAt" = $1`), and a
+  tuple target (`SET (name, age) = ($1, $2)`) types each placeholder from its own column.
+- The relations joined to a MySQL `DELETE` target (`DELETE u FROM users u JOIN posts p ON ...`) are in scope
+  for its `WHERE` clause, and bare `?` placeholders in their `ON` conditions bind before it.
+- `ruby-tiny-tds` leaves a bracketed identifier (`[a?b]`, `[col $1]`) alone when it names placeholders `@pN`,
+  in grouped and ungrouped queries alike.
+- `Catalog::column_generated_kind` resolves the relation among the catalog's tables first, so a table with no
+  generated columns no longer lends its name to a same-named table of another schema.
+- A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
+  assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
+  instead of being ignored.
+- `scythe audit` inline suppressions keep applying to the intended statement after
+  an earlier statement in the file failed to parse, after an empty statement
+  (`;;`) or after a `DO $$ ... $$` block. They now follow the statements the audit
+  itself parsed, in file order, instead of a separate count of `;`. An annotation
+  line inside a string or dollar-quoted body is no longer taken for an annotation.
+  The audited dialect's quoting decides what is a string or comment there (for
+  example a MySQL `'it\'s'` literal, `#` comment or backtick identifier, or a SQL
+  Server `[o'brien]` identifier).
+  An annotation attaches only to the statement that starts at the first code of
+  the next content line (comment-only lines, block comments included, may sit in
+  between): one inside a multi-line statement no longer suppresses a later,
+  unrelated statement.
+- Schema loading splits statements at the `;` that the dialect's lexical rules
+  leave outside strings, quoted identifiers and comments: nested block comments
+  (PostgreSQL, SQL Server), backslash escapes (MySQL strings, PostgreSQL `E'...'`,
+  Snowflake `'...'`), `#` comments (MySQL), `//` comments (Snowflake), backtick
+  identifiers (MySQL, SQLite), `[...]` identifiers (SQL Server, SQLite) and
+  `$$ ... $$` bodies (PostgreSQL, Snowflake) no longer split or hide a statement.
+  In MySQL `--` opens a comment only before whitespace (any Unicode whitespace), so `1--1` is an
+  expression and a `--` at the end of the input is code.
+- `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,
+  comment or dollar-quoted body are no longer mistaken for row-locking clauses,
+  and a column such as `x_for` no longer matches the `FOR` keyword.
+- The partial-index predicate of `ON CONFLICT (cols) WHERE ... DO ...` is located
+  on the text outside strings, quoted identifiers and dollar-quoted bodies, so a
+  quoted `"where"` or `"do"` identifier or a `$` inside a name no longer confuses it.
+- With `output_layout = "per_file"`, query files whose modules differ only in case (`Users.sql` and
+  `users.sql`, or `_Common.sql` next to the shared `_common.ts`) are rejected as colliding instead of
+  overwriting each other on a case-insensitive file system.
+- The TypeScript backends read `E'...'` strings the way the shared SQL lexer does, so a backslash-escaped
+  quote inside one no longer shifts placeholder rewriting and `LIMIT`/`OFFSET` parameter typing apart.
+- `SC-SEC08` no longer reports `CROSS JOIN LATERAL` or `JOIN LATERAL ... ON
+  true` when the lateral subquery or table function references a column of a
+  preceding `FROM` item, nor a table function without `LATERAL`
+  (`FROM t, unnest(t.arr)`, `CROSS JOIN jsonb_array_elements(t.data)`) that
+  does. A table alias declared inside the lateral subquery shadows the outer
+  one. A `LATERAL` item that does not reference the outer row is still
+  reported (issue #313).
+- `SC-P01` no longer warns about an `ORDER BY` without `LIMIT` when every row
+  source of the query is a CTE or derived table bounded by `LIMIT` /
+  `FETCH FIRST` (or an aggregate without `GROUP BY`). `LIMIT NULL` and a bare
+  `OFFSET` count as no limit, like `LIMIT ALL` (issue #315).
+- `scythe audit` inspects PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql`
+  statements. `sqlparser` implements the T-SQL grammar and rejects them, so
+  the audit read nothing from a procedure and reported it as an unparseable
+  statement (`SC-PARSE01`). The procedure's name, parameters, language,
+  security mode and body are now read from its tokens and checked by
+  `SC-SEC13` and `SC-SEC14`; a recovered procedure is no longer reported as
+  unparseable (issue #346).
+- `SC-SEC08` no longer reports a correlated `TABLE(...)` collection unnesting
+  (Oracle `FROM dept d, TABLE(d.employees) e`, Snowflake
+  `TABLE(FLATTEN(input => t.col))`), and its message for an unconstrained join
+  names every shape it reports (no join condition, a constant-true `ON`,
+  `CROSS JOIN`, `APPLY`).
+- `SC-SEC13` inspects the arguments of `format()` when the template is not a
+  single string literal (a variable or a concatenation), treating each as
+  consumed by `%s`, and keeps `format` argument positions intact when an
+  argument contains an `ARRAY[...]` constructor or a subscript.
+- `SC-P01` treats a T-SQL `SELECT TOP n` (without `PERCENT`) as a row limit,
+  in a CTE, a derived table or the top-level query.
+- `SC-SEC08` knows the alias of every `FROM` item (`UNNEST`, table functions,
+  `JSON_TABLE`, pivots) when it decides whether a `LATERAL` item is
+  correlated, and a name declared in a nested `EXISTS` subquery no longer
+  hides an outer reference (issue #313).
+- `SC-SEC08` reports a plain `LEFT JOIN` / `RIGHT JOIN ... ON true`, treats a
+  bare identifier argument of a table function or `UNNEST`
+  (`FROM posts, unnest(tags)`) as a reference to a preceding `FROM` item,
+  reads `JSON_TABLE`, `XMLTABLE` and `OPENJSON` as correlatable, and checks
+  every `SELECT` of the statement (CTE bodies, derived tables, subqueries,
+  `INSERT ... SELECT`) instead of only the top-level query (issue #313). It
+  also scans parenthesised join groups (`FROM (a CROSS JOIN b) JOIN c ON ...`),
+  and reports a join with no `ON`/`USING` (`FROM a JOIN b` in MySQL and
+  SQLite), a constant-true `ON` (`ON 1 = 1`), and an uncorrelated T-SQL
+  `CROSS APPLY` / `OUTER APPLY`. A MySQL `CROSS JOIN b ON ...` is an inner
+  join and stays silent.
+- `SC-SEC13` keeps a parameter sanitised in place clean in later assignments
+  (`tbl := quote_ident(tbl); v := tbl;`), no longer treats a comparison inside
+  a parenthesised subquery as making the selected value harmless, and treats
+  `numeric(10,2)`, `char(10)` and `timestamp(3) with time zone` as unnamed
+  procedure parameter types. A procedure keeps the spelling of its name in the
+  finding message (issue #346).
+- Documentation rule counts, the `README` audit rule count and the lint
+  rules reference now agree: 13 schema drift rules, 11 provenance rules, and
+  a Parse section for `SC-PARSE03`.
+- DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
+  `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
+  DuckDB page.
+- `java-r2dbc` and `kotlin-r2dbc` on MySQL, MariaDB and SQLite bind once per placeholder occurrence in
+  the statement text, as the JDBC backends do: `$2 ... $1` no longer swaps the two values and a
+  repeated `$1` is bound at each of its `?` slots.
+- `csharp-microsoft-sqlite` no longer appends a number to a `?` inside a quoted identifier or string
+  (`"what?"` was rewritten to `"what?1"`).
+- The error for `@optional` on a backend that binds each parameter once points at the annotations
+  guide instead of naming backends.
+- On MySQL, SQLite, MSSQL, Oracle and Snowflake, `?` followed by `-`, `|`, `||` or `&` (`a = ?-1`,
+  `name = ?||'x'`) is a placeholder and is rewritten; only PostgreSQL reads those as JSONB and
+  geometric operators.
+- A `/* ... */` comment nests only on PostgreSQL and MSSQL. On MySQL, SQLite, Oracle and Snowflake it
+  ends at the first `*/`, so SQL after `/* a /* b */` is no longer swallowed by the comment.
+- `@optional` on a predicate whose placeholder carries a cast (`created_at > $1::timestamptz`) left the
+  cast outside the guarded predicate, producing `(...)::timestamptz` and invalid SQL. The cast now
+  stays inside the predicate and is reused by the `IS NULL` test (issue #312).
+- `@optional` on a query that already guards a predicate with `$N IS NULL OR ...` no longer wraps that
+  predicate a second time; the SQL is emitted as written (issue #312).
+- `@optional` on a name shared by several parameters (`id` for `a.id = $1 OR b.id = $2`, renamed
+  `id_1` / `id_2`) rewrote none of them; a bare name now selects every one, and the renamed name
+  selects one.
+- `java-jdbc` and `java-r2dbc` declared array parameters with a primitive element (`List<int>`,
+  `List<@Nullable int>`), which is not valid Java; elements are now boxed (`List<Integer>`), which
+  also accepts a `null` element.
+- A `@type` or other known custom annotation (`@type`, `@nullable_elements`) is no longer reported by
+  lint rule `SC-PARSE03` as a misspelling of itself.
+- A `$N` written as a placeholder on MySQL or MariaDB is an error instead of a silent wrong answer
+  (issue #375): their lexer reads `$1` as an identifier, so the query used to analyze with no
+  parameter and generate a function without the argument. The error names the query and the
+  position and says to use `?`. A backtick-quoted `` `$1` `` is still an identifier.
+- A placeholder inside the subquery of `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` is bound
+  like one under `IN (SELECT ...)`; it used to fail with `UNBOUND_PLACEHOLDER` (issue #369).
+- An untyped quoted literal compared with a column (`id = '1'`, `created_at > '2024-01-01'`,
+  `flag = 'true'`) takes the column's type, as in PostgreSQL, instead of failing with
+  `TYPE_MISMATCH: operator does not exist: bigint = text`. The same holds for the value of an `INSERT`
+  or `UPDATE` assignment, an `IN` list, a `BETWEEN` bound and a `COALESCE` argument next to a typed one.
+  A literal PostgreSQL cannot read as the column's type is `invalid input syntax for type bigint: "abc"`
+  (or `value "40000" is out of range for type smallint`). Validated by the column's SQL type: integers
+  (PostgreSQL 16+ syntax: sign, `0x`/`0o`/`0b` prefixes, `_` between digits, range), `real` and `double
+  precision` (including range), `numeric`, `boolean`, `uuid` (braces, no hyphens, uppercase) and enum
+  labels. Other types, such as `money`, accept any literal. A literal is validated only against a
+  type that is certain, the declared type of a catalog column (also through a CTE or derived table that
+  selects it unchanged) or the target of an explicit cast: a computed operand (`price_money * 2`,
+  `max(price_money)`, `COALESCE(price_money, 0)`) accepts any literal. `numeric` accepts `_` between
+  digits of the integer part, fraction and exponent and only an unsigned `NaN`; a domain built on
+  itself has no validator. A typed text operand (`id = label`, `id = '1'::text`) is still an error.
+  A `COALESCE` whose typed arguments differ in declared type (`COALESCE(small_col, big_col, '99999')`)
+  resolves to a wider type, so its literals are not validated.
+  MySQL, SQLite, DuckDB, Redshift, CockroachDB and the other engines accept any literal; only
+  PostgreSQL rejects one when the query is prepared (issue #348).
+- SC-MIG03 no longer reports `CREATE INDEX` on a table created earlier in the same file (issue #314):
+  a table created in the file holds no rows and no deployed code uses it yet, so the index build
+  blocks nothing. An index on a table created in an earlier file, in another schema or in a rolled-back
+  span is still reported.
+- `scythe audit` and schema loading accept the PostgreSQL maintenance statements
+  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`
+  (the form SC-MIG28 recommends, which the parser does not read) and `VACUUM`
+  with an option list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
+  exits 1, and they add nothing to the catalog (issue #343). They have no parse
+  tree, so the migration rules that read statement text (SC-MIG20, SC-MIG22,
+  SC-MIG28 to SC-MIG32) look at `REINDEX`, `CLUSTER`, `DROP INDEX CONCURRENTLY`
+  and `VACUUM FULL` and no other rule does; audit reports each one as an `SC-PARSE04` warning that carries
+  the SQL parser's error message, and an inline annotation suppresses a finding
+  of those rules on it. `SC-PARSE04` is configurable through `[lint.rules]` and
+  `[lint.categories]`, can be suppressed inline, and is listed by
+  `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
+  `DO` body, is not seen by the catalog or audited: a pipeline that must not let
+  that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
+  counts only when a dollar-quoted or `'` string follows it, directly or after
+  `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
+  `DROP INDEX CONCURRENTLY` also removes the indexes it names from those the file
+  created, so a later `REINDEX` of one is no longer exempt.
+- `scythe audit` exempts the indexes PostgreSQL creates for `PRIMARY KEY`,
+  `UNIQUE` and `EXCLUDE` constraints of a table created earlier in the file
+  (`CREATE TABLE` and `ALTER TABLE ... ADD CONSTRAINT`), like an explicit
+  `CREATE INDEX`: `REINDEX INDEX t_pkey` right after `CREATE TABLE t (id INT
+  PRIMARY KEY)` no longer fires SC-MIG29 or SC-MIG20. Unnamed constraints get
+  PostgreSQL's default name (`t_pkey`, `t_a_b_key`, `t_a_excl`), shortened to 63
+  characters; the numeric suffix for a taken name is not modelled.
+- `CREATE OR REPLACE FUNCTION` compares return types as PostgreSQL does (`ProcedureCreate`): the type and
+  whether it is a set, and the names of the columns only for a row of two or more columns. A function with one
+  `OUT` argument returns that argument's type, and `RETURNS TABLE (x int)` is `SETOF int`, so `(a int)
+  RETURNS int` can be replaced by `(a int, OUT b int)` and `RETURNS TABLE (id int)` by `RETURNS TABLE (ident
+  int)`; `RETURNS TABLE (o varchar)` is a set and `(OUT o varchar)` is not, so neither replaces the other, and
+  nor does a `RETURNS TABLE (a int, b int)` replace `(OUT a int, OUT b int)`. A `CREATE FUNCTION` with neither
+  a `RETURNS` clause nor output arguments is an error (`function result type must be specified`) instead of
+  being skipped (issue #373).
+- Dialects without function overloading (MSSQL) keep one function per name: a second `CREATE FUNCTION` of the
+  name is an error (`function "f" already exists`) even with other argument types, and `CREATE OR ALTER`
+  replaces the function (issue #373).
+- `ALTER TABLE ... RENAME TO` and `ALTER VIEW ... RENAME TO` rename the relation's row type in the functions
+  declared over it, as `ALTER TYPE ... RENAME TO` does for a type, and `ALTER TYPE ... RENAME TO` resolves its
+  name once across enums, composite types and domains instead of renaming an enum and a composite of two
+  schemas together (issues #365, #373).
+- On PostgreSQL, `DROP TYPE`, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW` and `DROP SCHEMA` with `CASCADE` remove
+  the functions declared over what they drop (an argument, result or `OUT` column of the type, or of the row
+  type of a table or view), then the views that call a function with no overload left. Without `CASCADE` the
+  functions stay (issue #365).
+- `DROP FUNCTION name` without an argument list counts the overloads of every schema the name is visible
+  through (the replay `search_path`, else `public`): two overloads of different signatures in different schemas
+  are `function name "name" is not unique`, and one with the same signature in a later schema is hidden by the
+  earlier one (issue #373).
+- A `GRANT ... WITH GRANT OPTION` written inside `CREATE SCHEMA` stays one element; its `GRANT OPTION` no
+  longer starts another (issue #366).
+- Function overloads are identified by PostgreSQL type identity: argument typmods and type aliases no longer
+  matter, so `CREATE OR REPLACE FUNCTION f(v varchar(10))` and `DROP FUNCTION f(varchar)` find the same overload
+  instead of leaving a stale one behind, while `varchar` and `text`, and a domain and its base type, stay
+  separate overloads (issue #373). An argument that is an enum, composite type or domain is identified by the
+  key the `search_path` resolves its name to, so `f(mood)` and `f(app.mood)` are one overload; output
+  arguments are not part of the identity, `INOUT` and `VARIADIC` ones are, `float` is `double precision`,
+  `float(p)` is `real` up to 24 bits and `double precision` above, and `"char"` stays apart from `char`. A type
+  the catalog does not define is identified by its last name part (`citext` is `public.citext`), a table row
+  type by the key it resolves to, and `ALTER TYPE ... RENAME TO` renames the type in the functions declared
+  over it.
+- `CREATE OR REPLACE FUNCTION` on PostgreSQL also refuses to rename an input argument that had a name
+  (`cannot change name of input parameter "a"`) and to remove parameter defaults (`cannot remove parameter
+  defaults from existing function`), as PostgreSQL does; naming an unnamed argument is still accepted.
+- `DROP ... CASCADE` follows the chain to its end: a view removed because it calls a dropped function (or
+  reads a dropped type) takes the functions declared over that view's row type with it.
+- A `BEGIN ATOMIC ... END` function body stays in its statement while a schema file is replayed, so its `END`
+  is never read as a `COMMIT` (issue #366).
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
+  schema files now remove the object from the catalog instead of being ignored, in statement order, so `CREATE
+  DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308). `DROP TYPE`
+  removes one type across enums, composites and domains, and `DROP FUNCTION name(types)` finds the overload
+  with that signature in any schema. `SELECT ... INTO` (including over a set operation, parenthesised or not)
+  now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is applied, a renamed
+  table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation unchanged.
+- `scythe check` and `scythe snapshot` no longer print any part of a database connection string when they
+  fail to connect: the error names only the host, port, database and user (issue #356).
+- Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
+  `GENERATED ALWAYS AS (...) VIRTUAL` (PostgreSQL 18) as a generated column, and ignores `ALTER DOMAIN ... ADD
+  [CONSTRAINT name] CHECK (...)` and the other constraint commands (an `ADD [CONSTRAINT name] NOT NULL` is
+  still rejected) instead of failing on it, and reads `virtual` after a parenthesis as a generated-column
+  keyword only in `CREATE TABLE` and `ALTER TABLE` (issue #356).
+- `scythe inspect` no longer reports objects an extension owns (a
+  `pg_depend` dependency of type `e`): the views `CREATE EXTENSION
+  pg_stat_statements` creates, extension tables, functions and sequences were
+  reported by `SC-INS07` and by the other checks that read user-owned objects
+  (issue #347).
+- `scythe inspect` no longer reports an index a partition inherited from a
+  partitioned parent's index in `SC-INS03`, `SC-INS14`, `SC-INS15` and
+  `SC-INS16`: PostgreSQL refuses to drop it on its own, so the advice could not
+  be followed.
+- A user check that lists an engine other than `postgres` and sets `params`,
+  `source`, `analyzer` or `requires_extension` is rejected when the registry
+  loads; those keys are read by the PostgreSQL driver only and were ignored
+  without a word.
+- A check that could not run, or a row source that failed to load, reports the
+  server's message once in its `could not be executed` or `could not be loaded`
+  warning; it was repeated.
+
+- Oracle `:N` and MSSQL `@pN` placeholder conversion uses the shared SQL lexer: an apostrophe in a comment no
+  longer stops the conversion, and placeholder-like text in comments or quoted identifiers is left alone.
+- Oracle `RETURNING ... INTO` stripping and MSSQL `OUTPUT` conversion match whole keywords outside strings and
+  comments, so a column such as `printout` is no longer truncated and non-ASCII text in a comment no longer
+  corrupts the query or panics.
+- PostgreSQL `ON CONFLICT (cols) WHERE ...` is recognised when its keywords are separated by newlines, tabs,
+  several spaces or comments.
+- `@variants` options may be numbers (`-- @variants n = 10 | 100` for `LIMIT {{n}}`).
+- On MySQL and MariaDB, a placeholder passed to `CONCAT`, `GREATEST`, `LEAST` or `FORMAT` and written to a
+  `NOT NULL` column is no longer generated as nullable. `CONCAT_WS` with a NULL separator is strict everywhere.
+- A placeholder in a `CASE` result or `ELSE` arm written to a `NOT NULL` column is required unless the same
+  `CASE` tests it with `IS [NOT] NULL` or `IS [NOT] DISTINCT FROM`.
+- `@variants` queries whose combinations name a parameter differently get the neutral name `p<N>`, and a source
+  table that differs between combinations is no longer taken from the first one.
+- `CREATE TEMP TABLE` and temporary views no longer outlive the schema file that creates them, so they cannot
+  shadow a table of the same name in later files.
+- `DROP MATERIALIZED VIEW` works on a catalog built from inspected metadata, and `relation_kind` reports the
+  kind of relations parsed from DDL.
+- An `ALTER TABLE` that combines other actions with `SET TABLESPACE` applies the other actions instead of being
+  skipped whole.
+- ruby-tiny-tds renders a nil numeric or boolean parameter as SQL `NULL` (it produced invalid SQL or wrote 0),
+  coerces numeric parameters with `Integer()`/`Float()`/`BigDecimal` before splicing them into the SQL, and no
+  longer rewrites `@p1`-like text inside string literals or bracketed identifiers.
+- Ruby backends escape `#$var`, `#@ivar` and `#@@cvar` in embedded SQL as well as `#{`.
+- Stripping a block comment from embedded SQL no longer fuses neighbouring tokens, and optimizer hints
+  (`/*+ ... */`, MySQL `/*! ... */`) are kept.
+- A `$N` placeholder with no analyzed parameter, or too large to be a position, fails generation with an error
+  naming the query instead of panicking or binding position 0.
+- The audit's empty-table exemptions (SC-MIG20, SC-MIG33, SC-MIG36 and related) no longer apply after a `CALL`,
+  `EXECUTE` or `DO` block that may have filled the table.
+- User audit rules with a duplicate id are rejected instead of registering and reporting every match twice.
+- `scythe migrate` honours `migration_format` and natural file order: dbmate, goose and node-pg-migrate files
+  run only their up section, and `*.down.sql` files of an updown layout are not applied.
+- `scythe audit <file>` (and `scythe migrate apply --audit`) honour `migration_format` the same way, and fail
+  on an invalid `[[audit.rule]]` entry, `extra_rules` entry or `[lint]` table instead of running without it.
+- The `scythe lint` inspect connection warning no longer prints a password from a URL query string.
+- `scythe inspect` no longer reports a version-skip note for a check disabled with `enabled = false`, and a
+  failed run no longer leaves the previous run's skip notes behind.
+- `scythe generate` and `scythe check` refuse an `output` that resolves outside the project through a symlink
+  (a symlinked output directory, a symlinked subdirectory of a `per_file` output or a symlinked module file),
+  not only through `..` or an absolute path, unless `--allow-output-escape` is set; stale-module deletion
+  therefore never reaches files outside the project.
+- `scythe fmt` rewrites files matched by the config's globs only when they lie inside the project once
+  symlinks are resolved; a glob match outside it is an error naming the file and nothing is written.
+- `scythe inspect` on MySQL and MariaDB binds the schema names of the `information_schema` query as
+  parameters. A schema name with a backslash or quote in the committed DDL no longer alters the query.
+- `scythe inspect` no longer prints a database URL or key/value connection string in its engine error: it
+  names the engine only from a `scheme://` prefix, reads a libpq `key=value` string as PostgreSQL and says the
+  engine cannot be determined for anything else. A string counts as libpq's only when it parses with libpq's
+  grammar, names only libpq keywords and has no unescaped `;` in an unquoted value, so another driver's string
+  (`server=db;database=shop`, `Host=db Database=shop`) asks for `--dialect` instead of failing inside the
+  PostgreSQL driver; `key = value` with spaces around `=` is read too. The engine now follows the URL from `$DATABASE_URL`,
+  `$SCYTHE_DATABASE_URL` and `[inspect].database_url` too, so `DATABASE_URL=mysql://...` selects MySQL.
+- PostgreSQL connections fail with an error naming `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` or `$PGSSLCRLDIR` when
+  one is set (unless `sslmode=disable`) instead of ignoring it, and `$PGREQUIRESSL=1` means `sslmode=require`
+  when neither the string nor `$PGSSLMODE` sets a mode.
+- A `sslrootcert` bundle that holds a certificate rustls cannot use loads the others, as libpq does; the
+  connection fails only when none is usable.
+
+### Breaking
+
+- Library users: `scythe_lint::Finding` has a new public field `properties` and `StatementLock` a new public
+  field `rewrite`, so code that builds either with a struct literal must set them, and
+  `scythe_lint::locks_of` takes the `MigrationSettings` the locks are computed for.
+- `@optional` rejects a parameter in an `OR` arm without a hand-written `$N IS NULL` guard: a NULL argument made
+  the whole disjunction true and returned every row instead of skipping the arm.
+- The schema fingerprint tag is now `sch3`. It tells a view from a base table with the same columns in catalogs
+  parsed from DDL, and records implicit columns where they differ from a base table's (SQLite `WITHOUT ROWID`,
+  materialized views), so replacing a table with a view is reported as drift. Regenerate once after upgrading;
+  until then `scythe check` reports the provenance of earlier generated files as stale.
+- `typescript-pg`: `LIMIT $N` and `OFFSET $N` (and `FETCH FIRST $N ROWS`)
+  parameters are typed `number` under every `bigint` setting. Under the default
+  `bigint = "string"` they were `string`, so callers passing a numeric string
+  must now pass a number; under `bigint = "bigint"` they were `bigint` and are
+  now `number`.
+- Every backend: the `LIMIT`, `OFFSET` and `FETCH` placeholders of an
+  `INSERT ... SELECT` source now yield `limit_val` / `offset_val` parameters (they
+  were left out, so the statement was sent with an unbound `$N`); the generated
+  function gains an argument and the query's `queries=` fingerprint changes.
+- Every backend: `FETCH FIRST $N ROWS ONLY` now yields the `limit_val`
+  parameter (it was not extracted before), so the generated function gains an
+  argument and the query's `queries=` provenance fingerprint changes. Run
+  `scythe generate` after upgrading, or `scythe check` reports drift for
+  queries that use it.
+- `typescript-pg`: with `bigint = "number"` or `"bigint"`, importing the
+  generated file no longer installs the `int8` parsers; call
+  `registerScytheTypeParsers` once at start-up, before the first query.
+  Without it `int8` columns arrive as strings under a `number` or `bigint`
+  type. With `output_layout = "per_file"` the function lives in the shared
+  `_common` module and is imported from there.
+
+  ```typescript
+  import { types } from "pg";
+  import { registerScytheTypeParsers } from "./generated/queries.js";
+
+  registerScytheTypeParsers(types);
+  ```
+
+- Library users: `scythe_codegen::GeneratedCode` has a new public field
+  `support_defs`, and `scythe_core::analyzer::AnalyzedQuery` a new public field
+  `row_name`. Code that builds either with a struct literal must set them.
+
+## [0.21.1] - 2026-12-02
+
+### Fixed
+
+- npm publishes the Windows x64 binary as `scythe-cli-windows-x64`. npm's
+  spam filter rejects the previous `scythe-cli-win32-x64` name, so the
+  umbrella package now installs the Windows binary from the registry instead
+  of falling back to a GitHub download.
+- The npm download fallback extracts archives through tar 8's API after the
+  dependency bump to tar 8.
+
+## [0.21.0] - 2026-12-01
+
+### Added
+
+- `typescript-pg` accepts `bigint = "string" | "number" | "bigint"` for
+  `int8` values. The default, `string`, matches node-postgres, which returns
+  `int8` (`COUNT(*)`, `SUM(int)`, `row_number()`, `BIGINT` columns) as a
+  string; `number` accepts the precision loss, and `bigint` emits a
+  `types.setTypeParser` helper for OIDs 20 and 1016 (issue #293).
+- `typescript-pg` accepts `batch_transaction = "savepoint" | "begin" | "none"`
+  for `:batch`. The default, `savepoint`, joins the caller's transaction
+  instead of committing it (issue #297).
+- The `-- @type <column> = <neutral_type>` annotation overrides an output
+  column's inferred type, including a column the analyzer could not type on
+  its own (issue #300).
+- PostgreSQL full-text search, jsonpath and set/array builtins are known
+  functions: `to_tsvector`, `to_tsquery`, `plainto_tsquery`,
+  `websearch_to_tsquery`, `setweight`, `ts_rank`, `ts_rank_cd`,
+  `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`,
+  `jsonb_array_elements_text`, `string_to_array`, and `generate_series` in a
+  select list (issue #300).
+- npm ships five platform packages (`scythe-cli-<platform>`) and PyPI ships a
+  platform wheel per release target, each containing the full release archive
+  (binary, parser helpers, manifest and notices). Installation needs no
+  GitHub download and no proxy; the registry's integrity hashes cover the
+  binaries. A download fallback remains for hosts no platform covers (musl
+  Linux, Windows arm64). `scythe audit --cluster-scope` now finds its parser
+  helpers when installed from npm or PyPI.
+- A hand-maintained `typescript-pg-regressions` integration harness exercises
+  the runtime behaviour of the fixes below against a real database.
+
+### Changed
+
+- Minimum supported versions raised: Node.js 22, PHP 8.3, Elixir 1.17, Go
+  1.27, Java 25. Python 3.11 is now the minimum supported version; Python 3.10
+  reached end of life.
+- `typescript-pg` emits types that match node-postgres at runtime: `int64` is
+  `string` (see `bigint`), `date` is `Date`, and `JSON`/`JSONB` is `unknown`
+  (it can be an object, array, or scalar; `@json` still gives a typed object)
+  (issues #293, #294, #301).
+- Generated `typescript-pg` functions take `Pick<PoolClient, "query">` instead
+  of `PoolClient`, so a `Pool`, `Client`, or pooled client all work (issue
+  #303).
+- A quoted SQL identifier keeps its literal casing in generated field names;
+  `SELECT "createdAt"` is keyed `createdAt`, not `created_at` (issue #296).
+- Development tasks run with mise instead of go-task. `mise.toml` and
+  `mise.lock` pin every tool at the xberg-io/toolchains baseline, with Rust
+  still pinned by `rust-toolchain.toml`. Integration tasks live in
+  `integration_tests/mise.toml` and run from that directory.
+- CI installs its tools with `setup-mise`, runs its macOS jobs on `macos-26`
+  and `macos-26-intel`, and pins every action to a tag.
+- Governance and plugin bundles are regenerated with ai-rulez, which is no
+  longer pinned anywhere: tasks, the MCP server and the hook source follow its
+  latest release.
+- `generate:scaffolding` no longer rewrites an existing dependency manifest
+  (`go.mod`, `package.json`, `pom.xml`, `pyproject.toml`, ...). Those are owned
+  by their package manager, which also owns the committed lockfile;
+  `--force-deps` restores the template-driven behaviour.
+
+### Fixed
+
+- `<> ALL($1::text[])` registers its parameter, like `ANY` (issue #295).
+- Columns of `unnest(...)` in `FROM` resolve from the array element type,
+  including the multi-array, `WITH ORDINALITY`, aliased-column and bare-alias
+  forms (issue #299).
+- `@optional` rewrites type their placeholder for PostgreSQL
+  (`($1::text IS NULL OR …)`), instead of failing with "could not determine
+  data type of parameter" (issue #298).
+- A JSON parameter is JSON-encoded before binding, so a JS array round-trips
+  through `jsonb` instead of being sent as a PostgreSQL array literal (issue
+  #301).
+- The `:one`/`:opt` contract is documented correctly across the TypeScript,
+  Python, C#, Java and Kotlin pages: `:one` throws (or raises) on a missing
+  row, and `:opt` is the nullable variant (issue #302).
+- The Snowflake row adapter no longer calls `str()` on an already-`str` key,
+  which a newer pyrefly flagged.
+- The published crate manifests no longer repeat `license-file` alongside
+  `license` or `homepage` alongside `documentation`, which Cargo 1.100 warns
+  on.
+
+### Upgrade notes
+
+- `typescript-pg` `int64` is now `string`. Set `bigint = "number"` to keep the
+  old type, or `bigint = "bigint"` to install a `setTypeParser` helper.
+- `typescript-pg` `date` is now `Date`; `JSON`/`JSONB` is `unknown`. Use
+  `@json` for a typed object.
+- `:batch` now uses a savepoint by default and expects the caller's
+  transaction. Set `batch_transaction = "begin"` for the old standalone
+  behaviour, or `"none"` to leave transaction control to the caller.
+- A quoted column's field name keeps its literal casing, so a schema that
+  relied on the previous snake_case rename must alias the column in SQL or set
+  `field_case = "camelCase"`.
+
+## [0.20.2] - 2026-10-31
+
+### Changed
+
+- `duckdb` and `libduckdb-sys` move from the exact `=1.10506.1` pin to the
+  `1.20000` caret range. The pin existed only because DuckDB 1.2's static
+  extension autoregister archive broke the zig cross-linker the pre-0.20.1
+  single-job pipeline used; every archive is built natively on its own runner
+  now, so the workaround is obsolete (issue #278).
+- `release/duckdb-binary-sizes.json` is re-baselined for the DuckDB 1.2
+  binaries from native canary builds on the hosts this change could build on.
+  Entries that could not be observed here are marked `"measured": false` and
+  keep their previous figure until CI's `task release:canary` records them.
+- The `python-snowflake` backend reads result rows by projected column name
+  through `snowflake.connector.DictCursor` instead of by position. Generated
+  code therefore type-checks against both snowflake-connector-python 4.x and
+  5.x, whose `cursor.fetchall()` rows are typed `dict[str, Any]` (issue #281).
+  The python-snowflake harness lockfile moves to 5.1.0 and its minimum Python
+  to 3.11, as required by that connector release. The fakesnow-emulator run
+  pins the client to 4.x at invocation time because fakesnow 0.12.1 still
+  imports a module the 5.x connector removed; 5.x is covered by generated type
+  checking.
+- Workspace dependencies upgraded, including `sqruff-lib` 0.44 and the DuckDB
+  1.2 stack (`arrow` 60, `comfy-table` 8, `zip` removal). `cargo update` also
+  took the compatible patch releases across the workspace.
+
+## [0.20.1] - 2026-10-27
+
+### Fixed
+
+- Releases publish archives, checksums and a GitHub release again. GoReleaser
+  cleaned `dist` and then rejected its own distribution directory after the
+  parser-helper before-hook wrote into it ("dist is not empty"), so v0.20.0
+  reached crates.io with no installable release (issues #271 and #277).
+
+### Changed
+
+- The release pipeline no longer uses GoReleaser. Each of the five archives is
+  built natively on its own runner (Linux in a manylinux_2_28 container, macOS
+  on the native Intel and arm64 runners, Windows on MSVC) and uploaded to a
+  draft release that is promoted only once every archive and the checksums file
+  are present.
+- The Windows target is `x86_64-pc-windows-msvc` instead of the mingw
+  cross-build `x86_64-pc-windows-gnu`. The setup action, the npm and PyPI
+  wrappers and the binstall metadata resolve the same platform as before.
+- Workspace dependencies upgraded, including `rusqlite` 0.41, `sqruff-lib` 0.43,
+  `minijinja` 3 and the Arrow 60 stack. The integration test generator moved to
+  minijinja 3's `value::Serde` context wrapper.
+- `duckdb` stays on 1.10506.1 for this release. DuckDB 1.2 links its static
+  extension autoregister archive in a form the cross-compiler the old pipeline
+  used rejects; building natively removes that blocker, but the binary-size
+  ratchet has not been re-measured for it, so the upgrade lands separately.
+
+### Added
+
+- Publish CI verifies the published Linux archive: its checksum, the bundled
+  `scythe-pg15-parser`/`scythe-pg18-parser` helpers against
+  `pg-parser-manifest.json`, and the cluster-scope gate run from the extracted
+  archive for both grammar versions.
+- Publish CI fails unless crates.io, the GitHub release (including its "latest"
+  marker), npm and PyPI all carry the release, and publishes to crates.io only
+  after the archives are verified, so the channels cannot drift apart the way
+  they did for v0.20.0 and v0.18.2.
+
+### Security
+
+- Updated `rustls` to 0.23.46, `rustls-webpki` to 0.103.16, `tokio` to 1.54.1,
+  `ctutils` to 0.4.6 and `webpki-roots` to 1.0.11 to resolve RUSTSEC-2026-0346,
+  -0347, -0348, -0349, -0381, -0382, -0385 and -0386.
+
+## [0.20.0] - 2026-10-06
+
+### Added
+
+- `scythe audit --cluster-scope` gates PostgreSQL planned-schema inputs with a
+  real, version-pinned grammar (`--pg-version 15|18`, default 18) instead of a
+  hand-written scanner. It refuses, by default, every statement not proven
+  database-local: role and membership, database, tablespace, subscription,
+  parameter-privilege, `ALTER SYSTEM`, and shared-ownership writes.
+- Routine bodies (`DO`, `FUNCTION`, `PROCEDURE`) are inspected recursively,
+  including statically recoverable `EXECUTE`/`format(...)`; unresolved dynamic
+  SQL is refused rather than assumed local. Findings carry stable codes
+  (`SC-CLUSTER01`–`SC-CLUSTER04`) and can never be suppressed by `--severity` or
+  `--exit-zero`.
+- The pinned PostgreSQL parser helpers (`scythe-pg15-parser`,
+  `scythe-pg18-parser`), their provenance manifest, and third-party license
+  notices ship beside the `scythe` binary in the Linux and macOS release
+  archives. The PG18 helper is built from a pinned libpg_query 18.1.0 patch that
+  fixes three upstream PL/pgSQL JSON regressions (pganalyze/libpg_query#337).
+
+### Changed
+
+- Workspace versions and generated provenance headers move to 0.20.0.
+
+## [0.19.0] - 2026-10-04
+
+### Changed
+
+- Upgraded workspace dependencies and integration fixtures across the supported language backends,
+  including Snowflake, Exposed, and the TypeScript, .NET, Elixir, Ruby, and JVM drivers.
+- Updated release toolchain setup and expanded release-canary coverage for wrapper dispatch.
+
+### Fixed
+
+- Audit treats SQL parse gaps as operational failures even when a rule is disabled, filtered, or
+  invoked with `--exit-zero`.
+- Native Cargo is used for macOS release targets, and generated Kotlin Exposed fixture output and
+  import assertions are synchronized with the upgraded driver.
+
 ## [0.18.2] - 2026-09-23
 
 ### Fixed

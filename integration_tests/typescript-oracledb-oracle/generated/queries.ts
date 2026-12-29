@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-oracledb engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-oracledb engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
 import oracledb from 'oracledb';
 
 
@@ -216,7 +216,7 @@ export async function createUser(conn: oracledb.Connection, name: string, email:
 	};
 }
 
-export async function updateUserEmail(conn: oracledb.Connection, email: string, id: number): Promise<void> {
+export async function updateUserEmail(conn: oracledb.Connection, email: string | null, id: number): Promise<void> {
 	await conn.execute("UPDATE users SET email = :1 WHERE id = :2", [email, id]);
 }
 

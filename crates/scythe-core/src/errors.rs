@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::dialect::SqlDialect;
+
 #[derive(Debug)]
 pub struct ScytheError {
     pub code: ErrorCode,
@@ -42,6 +44,10 @@ pub enum ErrorCode {
     /// ([`ErrorCode::AmbiguousColumn`], [`ErrorCode::UnknownColumn`],
     /// [`ErrorCode::UnknownFunction`]) rather than folding into `TypeMismatch`.
     UnresolvedType,
+    /// A placeholder in the query text is not bound to any generated
+    /// parameter, so the emitted signature would have fewer parameters than the
+    /// SQL has placeholders (#310). Always a defect, never a style finding.
+    UnboundPlaceholder,
     InternalError,
 }
 
@@ -62,6 +68,7 @@ impl fmt::Display for ErrorCode {
             ErrorCode::InvalidRecursion => write!(f, "INVALID_RECURSION"),
             ErrorCode::InvalidConfig => write!(f, "INVALID_CONFIG"),
             ErrorCode::UnresolvedType => write!(f, "UNRESOLVED_TYPE"),
+            ErrorCode::UnboundPlaceholder => write!(f, "UNBOUND_PLACEHOLDER"),
             ErrorCode::InternalError => write!(f, "INTERNAL_ERROR"),
         }
     }
@@ -83,12 +90,24 @@ impl ScytheError {
         }
     }
 
+    /// Name the query the error was found in: `query "GetUser": <message>`.
+    #[must_use]
+    pub fn in_query(self, query_name: &str) -> Self {
+        Self::new(self.code, format!("query \"{query_name}\": {}", self.message))
+    }
+
     pub fn syntax(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::SyntaxError, msg)
     }
 
     pub fn unknown_table(name: &str) -> Self {
         Self::new(ErrorCode::UnknownTable, format!("table \"{name}\" does not exist"))
+    }
+
+    /// `name` exists but is not the kind of relation the statement names, e.g.
+    /// `DROP TABLE` on a view. `expected` is the noun the statement used.
+    pub fn wrong_relation_kind(name: &str, expected: &str) -> Self {
+        Self::new(ErrorCode::UnknownTable, format!("\"{name}\" is not a {expected}"))
     }
 
     pub fn unknown_column(name: &str) -> Self {
@@ -188,6 +207,18 @@ impl ScytheError {
         )
     }
 
+    /// A result column of PostgreSQL's `void` type under a command that returns
+    /// rows: `void` carries no value, so a row type has nothing to hold.
+    pub fn void_result_column(query: &str, column: &str, command: &str) -> Self {
+        Self::new(
+            ErrorCode::UnresolvedType,
+            format!(
+                "query \"{query}\": column \"{column}\" has type `void`, which carries no value a :{command} row can \
+                 hold -- use `-- @returns :exec` for a query that only calls the function, or select a value instead"
+            ),
+        )
+    }
+
     /// A multi-element `ROW(...)`/tuple constructor -- `(a, b)` (parses as
     /// `Expr::Tuple`) or the explicit `ROW(a, b)` call (parses as a function
     /// named `row`) -- neither of which has a single neutral type (#117, #223).
@@ -211,5 +242,64 @@ impl ScytheError {
             ErrorCode::UnresolvedType,
             format!("{subject} \"{column}\": scythe could not determine a type for this expression"),
         )
+    }
+
+    /// A placeholder the analyzer could not bind to a parameter (#310).
+    ///
+    /// `placeholder` is how the offender is shown to the user (`$2`), and
+    /// `cast_hint` is the explicit-cast spelling that gives scythe a position
+    /// it understands.
+    pub fn unbound_placeholder(query: &str, placeholder: &str, cast_hint: &str) -> Self {
+        Self::new(
+            ErrorCode::UnboundPlaceholder,
+            format!(
+                "query \"{query}\": placeholder {placeholder} is not bound to any generated parameter, so the \
+                 generated signature would omit it and the query would fail at runtime; scythe does not \
+                 yet bind a placeholder in this expression position -- add an explicit cast such as \
+                 {cast_hint} directly on the placeholder, or move it into a comparison or function argument"
+            ),
+        )
+    }
+
+    /// A parameter whose type nothing in the query determines (#318).
+    ///
+    /// `positional` selects the cast spelling in the hint: `CAST(? AS <type>)`
+    /// for `?` placeholders, `$N::<type>` for numbered ones. `dialect` picks a
+    /// text type the engine accepts as a cast target (MySQL has no `TEXT`).
+    pub fn unresolved_param_type(
+        query: &str,
+        position: i64,
+        name: &str,
+        positional: bool,
+        dialect: SqlDialect,
+    ) -> Self {
+        let cast_hint = match (positional, dialect) {
+            (true, SqlDialect::MySQL) => "CAST(? AS CHAR)".to_string(),
+            (true, _) => "CAST(? AS text)".to_string(),
+            (false, _) => format!("${position}::text"),
+        };
+        Self::new(
+            ErrorCode::UnresolvedType,
+            format!(
+                "query \"{query}\": cannot infer the type of parameter ${position} (\"{name}\"); add an \
+                 explicit cast so scythe can type it, e.g. {cast_hint}, or declare it with \
+                 `-- @type ${position} = <type>`"
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_query_names_the_query_and_keeps_the_code() {
+        let error = ScytheError::invalid_annotation("@optional references unknown parameter 'x'").in_query("GetUser");
+        assert_eq!(error.code, ErrorCode::InvalidAnnotation);
+        assert_eq!(
+            error.to_string(),
+            "INVALID_ANNOTATION: query \"GetUser\": @optional references unknown parameter 'x'"
+        );
     }
 }

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-mssql engine=mssql schema=sch2:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-mssql engine=mssql schema=sch3:f761f948742217a4 queries=q1:e28b6d666ef6b1da options=opt1:cbf29ce484222325
 import sql from "mssql";
 
 
@@ -159,7 +159,7 @@ VALUES (@p1, @p2, @p3, @p4)`);
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	pool: sql.ConnectionPool,
-	email: string,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	const request = pool.request();

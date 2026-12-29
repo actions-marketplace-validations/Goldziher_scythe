@@ -35,6 +35,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      release_has_helpers: ${{ steps.version.outputs.release_has_helpers }}
       crates_exists: ${{ steps.published.outputs.crates_exists }}
       release_assets_exist: ${{ steps.release_assets.outputs.release_assets_exist }}
       npm_exists: ${{ steps.published.outputs.npm_exists }}
@@ -57,17 +58,30 @@ jobs:
 
           version="${tag#v}"
 
+          # ~keep The parser helpers ship from 0.20.0 on. Re-runs of older tags must
+          # ~keep stay publishable, so verify_archive gates its helper assertions on
+          # ~keep this flag rather than on the archive's contents -- an archive that
+          # ~keep silently lost its helpers would otherwise read as "predates them".
+          has_helpers=false
+          if [ "$(printf '%s\n' "0.20.0" "$version" | sort -V | head -1)" = "0.20.0" ]; then
+            has_helpers=true
+          fi
+
           {
             echo "version=$version"
             echo "tag=$tag"
+            echo "release_has_helpers=$has_helpers"
           } >> "$GITHUB_OUTPUT"
 
           echo "Git tag: $tag"
           echo "Version: $version"
+          echo "Bundled parser helpers expected: $has_helpers"
 
-      - uses: go-task/setup-task@v2
+      # ~keep config-ref: a dispatched older tag may predate mise.toml.
+      - uses: xberg-io/actions/setup-mise@v1
         with:
-          version: 3.x
+          install: "false"
+          config-ref: ${{ github.sha }}
 
       # Runs before anything irreversible. `publish_crates` treats crates.io's
       # "already exists" as success, so a crate left at the previous version
@@ -83,11 +97,73 @@ jobs:
           declared="$(awk -F'"' '/^version = /{print $2; exit}' crates/scythe-cli/Cargo.toml)"
           if [ "$declared" != "$version" ]; then
             echo "::error::tag is v$version but crates/scythe-cli/Cargo.toml declares $declared."
-            echo "::error::Run 'task version:sync VERSION=$version' and commit before tagging."
+            echo "::error::Run 'mise run version:sync $version' and commit before tagging."
             exit 1
           fi
 
-          task version:check
+          # ~keep Gate on the tag's own tracked files: setup-mise restores the current mise
+          # ~keep config into an older checkout, so the task list would always offer
+          # ~keep version:check, and main's script fails against trees that predate it.
+          if git cat-file -e HEAD:mise-tasks/version/check.sh 2>/dev/null; then
+            mise run version:check
+          else
+            echo "::notice::v$version predates mise-tasks/version/check.sh; skipped it. The Cargo.toml check above still ran."
+          fi
+
+      # The npm platform packages and the umbrella's exact optionalDependencies
+      # pins are real published artifacts, so a pin that disagrees with a
+      # manifest installs a binary from another release. The committed values
+      # are 0.0.0 placeholders; the publish jobs stamp them, so this checks that
+      # every surface agrees with the umbrella rather than with the tag.
+      - name: Verify the wrapper version surfaces agree
+        run: |
+          set -euo pipefail
+
+          # ~keep A dispatched tag can predate the platform packages entirely; its
+          # ~keep tree has no per-platform manifests to compare.
+          if ! compgen -G 'release/npm/platforms/*/package.json' >/dev/null; then
+            echo "::notice::v${{ steps.version.outputs.version }} predates the npm platform packages; skipped the wrapper version check"
+            exit 0
+          fi
+
+          umbrella=release/npm/package.json
+          jq -e '.optionalDependencies | length > 0' "$umbrella" >/dev/null || {
+            echo "::error::$umbrella pins no platform packages"
+            exit 1
+          }
+          base_version="$(jq -er '.version' "$umbrella")"
+          pin_names="$(jq -r '.optionalDependencies | keys[]' "$umbrella" | sort)"
+
+          manifest_names="$(
+            for manifest in release/npm/platforms/*/package.json; do
+              name="$(jq -er '.name' "$manifest")"
+              platform_version="$(jq -er '.version' "$manifest")"
+              pin="$(jq -er --arg name "$name" '.optionalDependencies[$name] // empty' "$umbrella")"
+              if [ "$platform_version" != "$base_version" ] || [ "$pin" != "$base_version" ]; then
+                echo "::error::$manifest is $platform_version and pinned as '$pin'; expected $base_version" >&2
+                exit 1
+              fi
+              echo "$name"
+            done | sort
+          )"
+          if [ "$pin_names" != "$manifest_names" ]; then
+            echo "::error::optionalDependencies and the platform packages disagree:"
+            diff <(echo "$pin_names") <(echo "$manifest_names") >&2 || true
+            exit 1
+          fi
+
+          pyproject_version="$(grep -E '^version = "' release/pypi/pyproject.toml | head -1 | cut -d'"' -f2)"
+          init_version="$(grep -E '^__version__ = "' release/pypi/src/scythe_sql/__init__.py | cut -d'"' -f2)"
+          if [ "$pyproject_version" != "$init_version" ]; then
+            echo "::error::release/pypi pyproject.toml has $pyproject_version but __init__.py has $init_version"
+            exit 1
+          fi
+          grep -qE '^dynamic = \["dependencies"\]$' release/pypi/pyproject.toml || {
+            echo "::error::release/pypi/pyproject.toml must declare dynamic dependencies for the fallback wheel's certifi"
+            exit 1
+          }
+
+          echo "✓ npm umbrella, $(echo "$manifest_names" | wc -l | tr -d ' ') platform package(s) and PyPI placeholders agree"
 
       - name: Detect already-published versions
         id: published
@@ -132,19 +208,16 @@ jobs:
           version="${{ steps.version.outputs.version }}"
           release_assets_exist=false
 
-          # Require the COMPLETE set, not merely a non-zero count. goreleaser
-          # publishes the release live rather than as a draft, so a run that dies
-          # partway through uploading leaves a public release carrying some of the
-          # archives. A count-based check would then read that as "done" on every
-          # re-run, skip release_assets forever, and wedge the release with no
-          # automated way back -- while the npm and PyPI wrappers 404 for exactly
-          # the platforms whose archives are missing.
+          # ~keep Require the COMPLETE set, not merely a non-zero count. A run that
+          # ~keep dies partway through uploading, or a release promoted by hand, would
+          # ~keep otherwise read as "done" on every re-run and wedge the release with no
+          # ~keep automated way back -- while the npm and PyPI wrappers 404 for exactly
+          # ~keep the platforms whose archives are missing.
           required=(
             "scythe-x86_64-unknown-linux-gnu.tar.gz"
             "scythe-aarch64-unknown-linux-gnu.tar.gz"
-            "scythe-x86_64-apple-darwin.tar.gz"
             "scythe-aarch64-apple-darwin.tar.gz"
-            "scythe-x86_64-pc-windows-gnu.zip"
+            "scythe-x86_64-pc-windows-msvc.zip"
             "scythe_${version}_checksums.txt"
           )
 
@@ -166,11 +239,13 @@ jobs:
           echo "release_assets_exist=$release_assets_exist" >> "$GITHUB_OUTPUT"
           echo "GitHub release assets complete: $release_assets_exist"
 
-  release_assets:
-    name: Publish GitHub release assets
+  create_release:
+    name: Create draft release
     needs: meta
     if: needs.meta.outputs.release_assets_exist != 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.ensure.outputs.release_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -178,48 +253,233 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnu
-
-      - name: Install Zig
-        run: brew install zig mingw-w64
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
-      - uses: go-task/setup-task@v2
-        with:
-          version: 3.x
-
-      - name: Install cargo-zigbuild for the release canary
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
-
-      - name: Build and size-check all release targets
-        run: task release:canary
-
-      - name: Normalize legacy GoReleaser config for dispatch
-        if: github.event_name == 'workflow_dispatch'
-        run: perl -ni -e 'print unless /cargo install --locked cargo-zigbuild/' .goreleaser.yaml
-
-      - name: Build and publish GitHub release assets
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: "~> v2"
-          args: release --clean --skip=validate --timeout=2h
+      - name: Create the release as a draft
+        id: ensure
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TOKEN: ${{ secrets.HOMEBREW_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.meta.outputs.tag }}"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            release_id="$(gh release view "$tag" --json databaseId -q .databaseId)"
+            echo "release $tag already exists (id $release_id)"
+          else
+            prerelease=""
+            case "$tag" in
+              *-rc.* | *-beta* | *-alpha*) prerelease="--prerelease" ;;
+            esac
+            # ~keep Always a DRAFT. The build matrix uploads into it, and it stays
+            # ~keep invisible until finalize_release has seen all four archives and the
+            # ~keep checksums file. A failed platform build therefore leaves a hidden
+            # ~keep draft instead of the v0.20.0 state: a released version with none of
+            # ~keep its archives.
+            # ~keep Notes come from the tag's CHANGELOG section. A tag whose checkout predates the
+            # ~keep script or has no section for it gets GitHub's generated notes instead.
+            notes_file="$(mktemp)"
+            if [ -f scripts/release_notes.py ] && python3 scripts/release_notes.py "$tag" > "$notes_file"; then
+              notes=(--notes-file "$notes_file")
+            else
+              echo "no CHANGELOG section for $tag; using generated release notes"
+              notes=(--generate-notes)
+            fi
+            gh release create "$tag" --title "$tag" "${notes[@]}" \
+              --verify-tag --draft $prerelease >/dev/null
+            release_id=""
+            for _ in $(seq 1 8); do
+              release_id="$(gh release view "$tag" --json databaseId -q .databaseId 2>/dev/null || true)"
+              [ -n "$release_id" ] && [ "$release_id" != "null" ] && break
+              sleep 3
+            done
+            [ -n "$release_id" ] && [ "$release_id" != "null" ] || {
+              echo "::error::created release for $tag but its id never became visible" >&2
+              exit 1
+            }
+            echo "created draft release $tag (id $release_id)"
+          fi
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+  build_unix_assets:
+    name: Build / ${{ matrix.triple }}
+    needs: [meta, create_release]
+    if: needs.meta.outputs.release_assets_exist != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: aarch64-apple-darwin
+            os: macos-26
+          - triple: x86_64-pc-windows-msvc
+            os: windows-2022
+            # ~keep Fat LTO grows the MSVC binary instead of shrinking it.
+            lto: "off"
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - &checkout_asset
+        name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.triple }}
+
+      # ~keep The size ratchet and the archive smoke test both need python3; the
+      # ~keep runner images do not guarantee it on PATH under bash.
+      - uses: xberg-io/actions/setup-mise@v1
+        with:
+          tools: python
+          config-ref: ${{ github.sha }}
+
+      - name: Build the release binary
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto || 'fat' }}
+        run: |
+          set -euo pipefail
+          ulimit -n 4096 || true
+          cargo build --release --package scythe-cli --target "${{ matrix.triple }}"
+
+      - name: Enforce the binary size ratchet
+        run: |
+          set -euo pipefail
+          # ~keep Windows runners expose `python`, not always `python3`; the canary is
+          # ~keep the same script either way.
+          python_bin="$(command -v python3 || command -v python)"
+          "$python_bin" scripts/release-canary.py check --target "${{ matrix.triple }}" --target-dir target
+
+      - name: Package, smoke-test and upload the archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/scripts/build-release-asset.sh "${{ matrix.triple }}" "${{ needs.create_release.outputs.release_id }}"
+
+  build_linux_assets:
+    name: Build / ${{ matrix.triple }}
+    needs: [meta, create_release]
+    if: needs.meta.outputs.release_assets_exist != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ~keep Manylinux pins the glibc floor at 2.28 (RHEL 8+/9, Ubuntu 20.04+).
+          # ~keep Building on ubuntu-latest or ubuntu-22.04 would raise it to that
+          # ~keep runner's glibc and silently drop every older distribution.
+          - triple: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64:latest
+          - triple: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64:latest
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout_asset
+
+      - name: Install the toolchain and gh in the container
+        run: |
+          set -euo pipefail
+          # ~keep patch is required by build_pg_parser_helpers.sh and gh by
+          # ~keep release-asset.sh; neither ships in the manylinux image.
+          dnf install -y --quiet patch which make curl git tar gzip
+          if ! command -v gh >/dev/null 2>&1; then
+            dnf install -y --quiet 'dnf-command(config-manager)'
+            dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+            dnf install -y --quiet gh
+          fi
+
+      - name: Install Rust in the container
+        run: |
+          set -euo pipefail
+          # ~keep Fixed CARGO_HOME/RUSTUP_HOME: container steps do not share $HOME, so
+          # ~keep a rustup default toolchain installed under one HOME is invisible to a
+          # ~keep later step ("no default is configured").
+          export CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustup target add "${{ matrix.triple }}"
+          echo "CARGO_HOME=/opt/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=/opt/rustup" >> "$GITHUB_ENV"
+          echo "/opt/cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build the release binary
+        run: |
+          set -euo pipefail
+          ulimit -n 4096 || true
+          cargo build --release --package scythe-cli --target "${{ matrix.triple }}"
+
+      - name: Enforce the binary size ratchet
+        run: |
+          set -euo pipefail
+          # ~keep Windows runners expose `python`, not always `python3`; the canary is
+          # ~keep the same script either way.
+          python_bin="$(command -v python3 || command -v python)"
+          "$python_bin" scripts/release-canary.py check --target "${{ matrix.triple }}" --target-dir target
+
+      - name: Package, smoke-test and upload the archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/scripts/build-release-asset.sh "${{ matrix.triple }}" "${{ needs.create_release.outputs.release_id }}"
+
+  checksums:
+    name: Checksums
+    needs: [meta, create_release, build_unix_assets, build_linux_assets]
+    if: needs.meta.outputs.release_assets_exist != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Require all four archives before checksumming
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ needs.meta.outputs.version }}"
+          release_id="${{ needs.create_release.outputs.release_id }}"
+          mkdir -p dist
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            -q '.[].name' > /tmp/assets.txt
+          missing=0
+          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+            aarch64-apple-darwin; do
+            grep -qx "scythe-${triple}.tar.gz" /tmp/assets.txt || { echo "::error::missing scythe-${triple}.tar.gz"; missing=$((missing + 1)); }
+          done
+          grep -qx "scythe-x86_64-pc-windows-msvc.zip" /tmp/assets.txt || { echo "::error::missing the Windows archive"; missing=$((missing + 1)); }
+          [ "$missing" -eq 0 ] || { echo "::error::$missing archive(s) missing; refusing to checksum a partial release"; exit 1; }
+
+          while read -r name; do
+            bash .github/scripts/release-asset.sh download "$release_id" "$name" "dist/$name"
+          done < <(grep -E '^scythe-.+\.(tar\.gz|zip)$' /tmp/assets.txt)
+
+          ( cd dist && sha256sum scythe-*.tar.gz scythe-*.zip | sort ) > "dist/scythe_${version}_checksums.txt"
+          cat "dist/scythe_${version}_checksums.txt"
+
+      - name: Upload the checksums file
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/release-asset.sh upload \
+            "${{ needs.create_release.outputs.release_id }}" \
+            "dist/scythe_${{ needs.meta.outputs.version }}_checksums.txt" text/plain
 
   publish_crates:
     name: Publish crates.io
-    needs: meta
-    if: needs.meta.outputs.crates_exists != 'true'
+    needs: [meta, finalize_release]
+    # ~keep Assets first, crates second. crates.io has no unpublish, so the order
+    # ~keep that can be repaired is "archives exist, crate does not". v0.20.0 shipped
+    # ~keep crates while the release assets failed in a parallel job, which is how the
+    # ~keep two drifted apart (#277).
+    if: needs.meta.outputs.crates_exists != 'true' && needs.finalize_release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -229,7 +489,9 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
 
       - name: Authenticate to crates.io
         uses: rust-lang/crates-io-auth-action@v1
@@ -284,13 +546,13 @@ jobs:
 
   verify-binstall:
     name: Verify cargo-binstall install
-    needs: [meta, release_assets]
-    # `release_assets` is *skipped* (not "success") when assets already exist, which is the
-    # normal idempotent re-run case -- this job must still run then, so gate on it not having
-    # failed rather than on a plain `needs:` (which would skip verification on every re-run).
+    needs: [meta, finalize_release]
+    # ~keep Gates on the release being published, not on the build jobs: a re-run over an
+    # ~keep already-complete release skips every build job, and binstall verification must
+    # ~keep still run then.
     if: >-
       always() && needs.meta.result == 'success'
-      && needs.release_assets.result != 'failure'
+      && needs.finalize_release.result == 'success'
     uses: xberg-io/actions/.github/workflows/reusable-binstall-verify.yml@v1
     with:
       package-name: scythe-cli
@@ -300,20 +562,113 @@ jobs:
       targets: |
         [
           {"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu"},
-          {"os": "macos-latest", "target": "aarch64-apple-darwin"},
-          {"os": "windows-latest", "target": "x86_64-pc-windows-gnu"}
+          {"os": "macos-26", "target": "aarch64-apple-darwin"},
+          {"os": "windows-2022", "target": "x86_64-pc-windows-msvc"}
         ]
       smoke-command: |
         scythe --version
 
-  finalize_release:
-    name: Verify GitHub release is complete
-    needs: [meta, release_assets]
+  verify_archive:
+    name: Verify the release archives
+    needs: [meta, checksums]
+    # ~keep `checksums` is *skipped* when the assets already exist, which is the normal
+    # ~keep idempotent re-run case, and this job must still run then.
     if: >-
       always() && needs.meta.result == 'success'
-      && (needs.release_assets.result == 'success' || needs.release_assets.result == 'skipped')
+      && (needs.checksums.result == 'success' || needs.checksums.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+
+      - name: Download the Linux archive and verify its checksum
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          archive="scythe-x86_64-unknown-linux-gnu.tar.gz"
+          checksums="scythe_${RELEASE_VERSION}_checksums.txt"
+          mkdir -p extracted
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern "$checksums" --dir extracted
+
+          for asset in "$archive" "$checksums"; do
+            [ -s "extracted/$asset" ] || { echo "::error::missing release asset $asset" >&2; exit 1; }
+          done
+
+          # ~keep --ignore-missing: the checksums file covers all four targets, and only
+          # ~keep the Linux archive is downloaded here. Every other line stays unverified,
+          # ~keep which the binstall and wrapper smoke tests cover from the published assets.
+          ( cd extracted && sha256sum --check --ignore-missing "$checksums" )
+          tar -xzf "extracted/$archive" -C extracted
+          [ -x extracted/scythe ] || { echo "::error::the Linux archive does not contain an executable scythe" >&2; exit 1; }
+
+      - name: Report that this release predates the bundled parser helpers
+        # ~keep Releases before 0.20.0 never carried helpers, and a re-run of one must
+        # ~keep still be able to publish npm/PyPI. From 0.20.0 the helper assertions
+        # ~keep below are unconditional, so a dropped helper fails the release.
+        if: needs.meta.outputs.release_has_helpers != 'true'
+        run: echo "release ${{ needs.meta.outputs.version }} predates the bundled parser helpers (0.20.0); skipping helper assertions"
+
+      - name: Assert the archive carries the parser helpers, manifest and notices
+        if: needs.meta.outputs.release_has_helpers == 'true'
+        run: |
+          set -euo pipefail
+
+          required=(
+            scythe
+            scythe-pg15-parser
+            scythe-pg18-parser
+            pg-parser-manifest.json
+            THIRD_PARTY_LICENSES.txt
+            PARSER_PROTOCOL.md
+          )
+          missing=0
+          for file in "${required[@]}"; do
+            if [ ! -e "extracted/$file" ]; then
+              echo "::error::the Linux archive is missing $file"
+              missing=$((missing + 1))
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "archive carries all ${#required[@]} bundled files"
+
+      - name: Verify the bundled helper manifest against the bundled binaries
+        if: needs.meta.outputs.release_has_helpers == 'true'
+        run: sh crates/scythe-cli/src/commands/audit/test_pg_parser_helpers.sh "$PWD/extracted"
+
+      - name: Run the cluster-scope gate from the extracted archive
+        # ~keep This is the acceptance control for #271: an archive that ships helpers
+        # ~keep which do not run is indistinguishable from one that ships none, and the
+        # ~keep canary only builds them -- it never exercises them from an archive.
+        if: needs.meta.outputs.release_has_helpers == 'true'
+        run: |
+          set -euo pipefail
+          sh scripts/test-cluster-scope-gate.sh "$PWD/extracted/scythe" "$PWD/extracted" 18
+          sh scripts/test-cluster-scope-gate.sh "$PWD/extracted/scythe" "$PWD/extracted" 15
+
+  finalize_release:
+    name: Verify GitHub release is complete
+    needs: [meta, create_release, checksums, verify_archive]
+    if: >-
+      always() && needs.meta.result == 'success'
+      && (needs.verify_archive.result == 'success'
+      || needs.meta.outputs.release_assets_exist == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      # ~keep The workflow commit, not the tag: this job reads only the release through
+      # ~keep the API, and an older tag predates .github/scripts/release-asset.sh.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
       - name: Verify and publish the complete release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -322,12 +677,16 @@ jobs:
         run: |
           set -euo pipefail
 
+          # ~keep Promote by numeric id, never by tag: a tag can resolve to more than one
+          # ~keep release record, which is how assets ended up split across two releases.
+          release_id="$(bash .github/scripts/release-asset.sh resolve \
+            "$RELEASE_TAG" false "${{ needs.create_release.outputs.release_id }}")"
+
           required=(
             "scythe-x86_64-unknown-linux-gnu.tar.gz"
             "scythe-aarch64-unknown-linux-gnu.tar.gz"
-            "scythe-x86_64-apple-darwin.tar.gz"
             "scythe-aarch64-apple-darwin.tar.gz"
-            "scythe-x86_64-pc-windows-gnu.zip"
+            "scythe-x86_64-pc-windows-msvc.zip"
             "scythe_${RELEASE_VERSION}_checksums.txt"
           )
 
@@ -345,42 +704,184 @@ jobs:
             exit 1
           fi
 
-          gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
+          echo "promoted release $release_id ($RELEASE_TAG) to published"
 
-  update_major_tag:
-    name: Move the major version tag
+  publish_homebrew:
+    name: Update Homebrew formula
     needs: [meta, finalize_release]
-    if: needs.finalize_release.result == 'success' && !contains(needs.meta.outputs.version, '-rc') && !contains(needs.meta.outputs.version, '-beta') && !contains(needs.meta.outputs.version, '-alpha')
+    if: >-
+      always() && needs.meta.result == 'success'
+      && needs.finalize_release.result == 'success'
+      && !contains(needs.meta.outputs.version, '-rc')
+      && !contains(needs.meta.outputs.version, '-beta')
+      && !contains(needs.meta.outputs.version, '-alpha')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+        uses: actions/checkout@v7
 
-      - name: Move the major tag to this release
+      - name: Generate the formula and push it to the tap
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TOKEN: ${{ secrets.HOMEBREW_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TOKEN:-}" ]; then
+            echo "::warning::HOMEBREW_TOKEN is not configured; the tap formula was not updated"
+            exit 0
+          fi
+
+          release_id="$(bash .github/scripts/release-asset.sh resolve "$RELEASE_TAG" false "")"
+          checksums="scythe_${RELEASE_VERSION}_checksums.txt"
+          bash .github/scripts/release-asset.sh download "$release_id" "$checksums" "dist-checksums.txt"
+          ./scripts/update-homebrew-formula.sh "$RELEASE_VERSION" dist-checksums.txt > scythe.rb
+
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TOKEN}@github.com/Goldziher/homebrew-tap.git" tap
+          cp scythe.rb tap/Formula/scythe.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/scythe.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date"
+          else
+            git commit -m "scythe ${RELEASE_VERSION}"
+            git push
+          fi
+
+  verify_channels:
+    name: Verify every channel carries the release
+    needs:
+      - meta
+      - publish_crates
+      - finalize_release
+      - publish_npm
+      - publish_pypi
+      - package_plugins
+      - publish_plugin_npm
+      - publish_plugin_pypi
+    # ~keep Runs even when a publish job failed: the point of this job is to turn
+    # ~keep "crates.io has it but the release/npm/PyPI do not" into a red run instead
+    # ~keep of a green one. That divergence is what left v0.20.0 and v0.18.2
+    # ~keep uninstallable through the setup action (#277).
+    if: always() && needs.meta.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      # ~keep This job has no checkout of its own; only the mise config is needed.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            mise.toml
+            mise.lock
+            mise.ci.toml
+            mise.ci.lock
+          sparse-checkout-cone-mode: false
+      - uses: xberg-io/actions/setup-mise@v1
+        with:
+          mise-env: ci
+          tools: node=22
+
+      - name: Reject failed or skipped plugin distribution jobs
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          import os
+
+          results = json.loads(os.environ['RESULTS_JSON'])
+          plugin_jobs = ('package_plugins', 'publish_plugin_npm', 'publish_plugin_pypi')
+          failed = [name for name in plugin_jobs if results[name]['result'] != 'success']
+          if failed:
+              raise SystemExit(f"Incomplete plugin distribution: {', '.join(failed)}")
+          print(f'Verified {len(plugin_jobs)}/{len(plugin_jobs)} plugin distribution jobs succeeded')
+          PYCODE
+
+      - name: Assert crates.io, the GitHub release, npm and PyPI all carry the version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          major="v${RELEASE_VERSION%%.*}"
-          sha="$(git rev-list -n1 "$RELEASE_TAG")"
-          remote_sha="$(git ls-remote --tags origin "refs/tags/${major}" | awk '{print $1}')"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f "$major" "$sha"
-          git push --force-with-lease="refs/tags/${major}:${remote_sha}" origin "refs/tags/${major}"
-          echo "Moved ${major} to ${RELEASE_TAG} (${sha})"
+
+          failures=0
+          retry() {
+            local label="$1"
+            shift
+            for attempt in $(seq 1 30); do  # 10 min: registry propagation outlasts a 2 min budget
+              if "$@" >/dev/null 2>&1; then
+                echo "OK   $label"
+                return 0
+              fi
+              [ "$attempt" -eq 30 ] && break
+              echo "waiting for $label (attempt $attempt)..."
+              sleep 20
+            done
+            echo "::error::$label does not carry $RELEASE_VERSION"
+            failures=$((failures + 1))
+            return 0
+          }
+
+          # crates.io rejects curl's default User-Agent with 403, which would make this
+          # probe fail for a published crate exactly as it fails for a missing one.
+          crates_probe() {
+            curl -fsS -A "scythe-release-workflow (https://github.com/Goldziher/scythe)" \
+              "https://crates.io/api/v1/crates/scythe-cli/${RELEASE_VERSION}"
+          }
+          retry "crates.io scythe-cli $RELEASE_VERSION" crates_probe
+
+          retry "npm scythe-cli@$RELEASE_VERSION" npm view "scythe-cli@${RELEASE_VERSION}" version
+
+          pypi_probe() {
+            curl -fsS "https://pypi.org/pypi/scythe-sql/${RELEASE_VERSION}/json"
+          }
+          retry "PyPI scythe-sql $RELEASE_VERSION" pypi_probe
+
+          # ~keep The setup action resolves `version: latest` through `gh release view`, so
+          # ~keep a newer release that is not the repository's latest silently pins every
+          # ~keep action user to an older version.
+          release_is_latest() {
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name)" = "$RELEASE_TAG" ]
+          }
+          retry "GitHub release $RELEASE_TAG marked latest" release_is_latest
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::$failures channel(s) did not receive $RELEASE_VERSION"
+            exit 1
+          fi
+          echo "crates.io, GitHub releases, npm and PyPI all carry $RELEASE_VERSION"
+
+  update_major_tag:
+    name: Move the major version tag
+    needs: [meta, verify_channels]
+    if: always() && needs.verify_channels.result == 'success' && !contains(needs.meta.outputs.version, '-rc') && !contains(needs.meta.outputs.version, '-beta') && !contains(needs.meta.outputs.version, '-alpha')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # ~keep No tag ref here: the script comes from the workflow's own revision, and
+          # ~keep `fetch-depth: 0` still brings every tag the lookup needs.
+          fetch-depth: 0
+
+      - name: Move the major tag to this release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TOKEN: ${{ secrets.HOMEBREW_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: bash .github/scripts/move-major-tag.sh "$RELEASE_TAG" "$RELEASE_VERSION"
 
   smoke_wrappers:
     name: Smoke test npm/PyPI wrappers
-    needs: [meta, release_assets]
+    needs: [meta, finalize_release]
     # ~keep Must run *before* publishing: a smoke test that runs after publish tells you about a
-    # package you can no longer unpublish. Gate on release_assets not having failed (same
-    # idempotent-rerun reasoning as verify-binstall above), not on a plain `needs:`.
+    # ~keep package you can no longer unpublish. Gate on release_assets not having failed (same
+    # ~keep idempotent-rerun reasoning as verify-binstall above), not on a plain `needs:`.
     #
     # Run when *either* registry still needs publishing, not just npm. Both publish jobs
     # require this job to have succeeded, so gating it on npm alone would deadlock the
@@ -388,182 +889,403 @@ jobs:
     # result is not 'success' -> publish_pypi can never run.
     if: >-
       always() && needs.meta.result == 'success'
-      && needs.release_assets.result != 'failure'
+      && needs.finalize_release.result == 'success'
       && (needs.meta.outputs.npm_exists != 'true' || needs.meta.outputs.pypi_exists != 'true')
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-26, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+      # ~keep Archives before 0.20.0 carry no parser helpers; the packaging asserts
+      # ~keep them only from that release on, so an old tag stays re-publishable.
+      SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
+      EXPECT_HELPERS: ${{ needs.meta.outputs.release_has_helpers }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - uses: xberg-io/actions/setup-mise@v1
         with:
-          node-version: "22"
+          mise-env: ci
+          tools: pnpm node=22 uv python=3.12
+          config-ref: ${{ github.sha }}
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.12"
+      - name: Resolve the host platform package and release archive
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              triple=x86_64-unknown-linux-gnu
+              package=scythe-cli-linux-x64-gnu
+              platform_dir=linux-x64-gnu
+              ;;
+            macOS)
+              triple=aarch64-apple-darwin
+              package=scythe-cli-darwin-arm64
+              platform_dir=darwin-arm64
+              ;;
+            Windows)
+              triple=x86_64-pc-windows-msvc
+              package=scythe-cli-windows-x64
+              platform_dir=win32-x64
+              ;;
+            *)
+              echo "::error::unexpected runner OS $RUNNER_OS"
+              exit 1
+              ;;
+          esac
+          case "$triple" in
+            *windows*) archive="scythe-${triple}.zip" ;;
+            *) archive="scythe-${triple}.tar.gz" ;;
+          esac
+          {
+            echo "TRIPLE=$triple"
+            echo "PLATFORM_PACKAGE=$package"
+            echo "PLATFORM_DIR=$platform_dir"
+            echo "ARCHIVE=$archive"
+          } >> "$GITHUB_ENV"
+          echo "host platform package: $package ($triple)"
 
-      - name: Build and install npm wrapper
+      - name: Download the host release archive and the checksums
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ARCHIVE" --pattern "scythe_${VERSION}_checksums.txt" --dir artifacts --clobber
+          ls -l artifacts
+
+      - name: Pack the umbrella and the host platform package
         working-directory: release/npm
         run: |
           set -euo pipefail
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
-          npm pack
-          tarball="$(ls ./*.tgz)"
-          npm install -g "$tarball"
-          npm root -g >npm-global-root.txt
+          node set-version.js "$VERSION"
+          # ~keep pnpm rejects a CRLF bin shebang (ERR_PNPM_BIN_CRLF) and a Windows
+          # ~keep checkout adds CR. The attribute asks for LF; normalise anyway.
+          node -e 'const fs=require("node:fs");const f="bin/scythe";fs.writeFileSync(f,fs.readFileSync(f,"utf8").replace(/\r\n/g,"\n"))'
+          bash stage-binaries.sh --artifacts "$GITHUB_WORKSPACE/artifacts" --only "$TRIPLE"
 
-      - name: Verify the npm shim reports the exact tag version and forwards the exit code
-        # Invokes the committed bin/scythe shim, not the downloaded binary directly, so this
-        # also proves argument and exit-code forwarding. Retries absorb CDN propagation delay
-        # for release assets that were just published by the `release_assets` job.
+          # The resolver/fallback unit tests, including the case where no platform
+          # package is installed and the cached download is the only candidate.
+          # ~keep pnpm 12 installs the dependencies before running the script, which
+          # ~keep would trigger the postinstall fallback download; skip it here.
+          SCYTHE_SKIP_DOWNLOAD=1 pnpm test
+
+          pnpm pack >/dev/null
+          (cd "platforms/$PLATFORM_DIR" && pnpm pack >/dev/null)
+          # ~keep Explicit globs rather than `ls`: the package name and the runner temp
+          # ~keep path can hold characters shellcheck rightly refuses to parse from ls.
+          shopt -s nullglob
+          umbrella_tgz=(./*.tgz)
+          platform_tgz=(./platforms/"$PLATFORM_DIR"/*.tgz)
+          [ "${#umbrella_tgz[@]}" -eq 1 ] || {
+            echo "::error::expected one umbrella tarball, found ${#umbrella_tgz[@]}"
+            exit 1
+          }
+          [ "${#platform_tgz[@]}" -eq 1 ] || {
+            echo "::error::expected one platform tarball, found ${#platform_tgz[@]}"
+            exit 1
+          }
+          {
+            echo "UMBRELLA_TGZ=$PWD/${umbrella_tgz[0]}"
+            echo "PLATFORM_TGZ=$PWD/${platform_tgz[0]}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the npm wrapper offline and assert the helpers travel with the binary
         run: |
           set -euo pipefail
-          global_root="$(cat release/npm/npm-global-root.txt)"
-          shim="$global_root/scythe-cli/bin/scythe"
+          smoke="$RUNNER_TEMP/scythe-npm-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          (cd "$smoke" && npm init -y >/dev/null 2>&1)
 
-          for attempt in $(seq 1 10); do
-            if output="$(node "$shim" --version 2>&1)"; then
-              echo "$output"
-              if [[ "$output" == *"$VERSION"* ]]; then
-                echo "npm wrapper OK: $output"
-                break
-              fi
-            fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "npm wrapper never reported version $VERSION (last output: ${output:-<none>})" >&2
+          # ~keep --no-optional keeps the registry from supplying a platform package and
+          # ~keep --ignore-scripts keeps the download fallback from running, so only the
+          # ~keep local platform tarball can provide the binary. That is what makes this
+          # ~keep an offline install rather than a download.
+          (cd "$smoke" && npm install --ignore-scripts --no-optional --no-audit --no-fund "$UMBRELLA_TGZ")
+          (cd "$smoke" && npm install --ignore-scripts --no-audit --no-fund "$PLATFORM_TGZ")
+
+          shim="$(cd "$smoke" && node -p "require.resolve('scythe-cli/bin/scythe').replace(/\\\\/g, '/')")"
+          cache="$RUNNER_TEMP/scythe-npm-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 node "$shim" --version 2>&1)"
+          echo "$output"
+          case "$output" in
+            *"$VERSION"*) ;;
+            *)
+              echo "::error::the npm shim did not report $VERSION (output: $output)"
               exit 1
-            fi
-            echo "retrying (attempt $attempt)..."
-            sleep 10
-          done
-
-          if node "$shim" this-is-not-a-real-subcommand >/dev/null 2>&1; then
-            echo "expected non-zero exit code from an invalid subcommand" >&2
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the npm shim downloaded a binary instead of using the platform package"
+            exit 1
+          fi
+          if SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 node "$shim" this-is-not-a-real-subcommand >/dev/null 2>&1; then
+            echo "::error::expected non-zero exit code from an invalid subcommand"
             exit 1
           fi
 
-      - name: Build and install PyPI wrapper
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            binary_member="scythe.exe"
+            helper_member="PARSER_HELPERS_UNAVAILABLE.txt"
+          else
+            binary_member="scythe"
+            helper_member="scythe-pg15-parser,scythe-pg18-parser,pg-parser-manifest.json"
+          fi
+          if [ "$EXPECT_HELPERS" = "true" ]; then
+            required="$binary_member,$helper_member"
+          else
+            required="$binary_member"
+          fi
+          SMOKE="$smoke" PLATFORM_PACKAGE="$PLATFORM_PACKAGE" REQUIRED="$required" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dir = path.dirname(
+            require.resolve(`${process.env.PLATFORM_PACKAGE}/package.json`, { paths: [process.env.SMOKE] }),
+          );
+          const missing = process.env.REQUIRED.split(",").filter((name) => !fs.existsSync(path.join(dir, "bin", name)));
+          if (missing.length > 0) {
+            console.error(`the platform package is missing ${missing.join(", ")} in ${path.join(dir, "bin")}`);
+            process.exit(1);
+          }
+          console.log(`platform package carries ${process.env.REQUIRED}`);
+          JS
+
+      - name: Build the host platform wheel and the download-fallback wheel
         working-directory: release/pypi
         run: |
           set -euo pipefail
-          uv run python scripts/set_version.py "$VERSION"
-          uv build --wheel
-          wheel="$(ls dist/*.whl)"
+          python_bin="$(command -v python3 || command -v python)"
+          "$python_bin" scripts/set_version.py "$VERSION"
+          uv venv .build-venv
+          if [ -x .build-venv/bin/python ]; then build_py=.build-venv/bin/python; else build_py=.build-venv/Scripts/python.exe; fi
+          uv pip install --python "$build_py" build hatchling
+          "$build_py" build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --only "$TRIPLE" --no-fallback --out dist-host
+          "$build_py" build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --only fallback --out dist-fallback
 
-          uv venv .smoke-venv
-          if [ -x .smoke-venv/bin/python ]; then
-            pybin=.smoke-venv/bin/python
-            scythe_bin=.smoke-venv/bin/scythe
-          else
-            pybin=.smoke-venv/Scripts/python.exe
-            scythe_bin=.smoke-venv/Scripts/scythe.exe
-          fi
-
-          uv pip install --python "$pybin" "$wheel"
-          echo "scythe_bin=$PWD/$scythe_bin" >> "$GITHUB_ENV"
-
-      - name: Verify the PyPI console script reports the exact tag version and forwards the exit code
-        # Invokes the installed `scythe` console script (scythe_sql.cli:main), which
-        # downloads-then-execs the real binary on first run -- same argument/exit-code
-        # forwarding guarantee as the npm shim. Retries absorb CDN propagation delay.
+      - name: Install the platform wheel offline and assert the helpers travel with the binary
+        working-directory: release/pypi
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 10); do
-            if output="$("$scythe_bin" --version 2>&1)"; then
-              echo "$output"
-              if [[ "$output" == *"$VERSION"* ]]; then
-                echo "PyPI wrapper OK: $output"
-                break
-              fi
-            fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "PyPI wrapper never reported version $VERSION (last output: ${output:-<none>})" >&2
-              exit 1
-            fi
-            echo "retrying (attempt $attempt)..."
-            sleep 10
-          done
+          uv venv .smoke-platform
+          if [ -x .smoke-platform/bin/python ]; then
+            pybin=.smoke-platform/bin/python
+            scythe_bin=.smoke-platform/bin/scythe
+          else
+            pybin=.smoke-platform/Scripts/python.exe
+            scythe_bin=.smoke-platform/Scripts/scythe.exe
+          fi
+          uv pip install --python "$pybin" --no-index --no-deps dist-host/*.whl
 
-          if "$scythe_bin" this-is-not-a-real-subcommand >/dev/null 2>&1; then
-            echo "expected non-zero exit code from an invalid subcommand" >&2
+          cache="$RUNNER_TEMP/scythe-py-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" --version 2>&1)"
+          echo "$output"
+          case "$output" in
+            *"$VERSION"*) ;;
+            *)
+              echo "::error::the PyPI console script did not report $VERSION (output: $output)"
+              exit 1
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the PyPI console script downloaded a binary instead of using the platform wheel"
+            exit 1
+          fi
+
+          "$pybin" - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import scythe_sql
+
+          bin_dir = Path(scythe_sql.__file__).resolve().parent / "bin"
+          binary = "scythe.exe" if os.name == "nt" else "scythe"
+          helpers = (
+              ("PARSER_HELPERS_UNAVAILABLE.txt",)
+              if os.name == "nt"
+              else ("scythe-pg15-parser", "scythe-pg18-parser", "pg-parser-manifest.json")
+          )
+          required = (binary, *helpers) if os.environ.get("EXPECT_HELPERS") == "true" else (binary,)
+          missing = [name for name in required if not (bin_dir / name).exists()]
+          if missing:
+              sys.exit(f"the platform wheel is missing {missing} in {bin_dir}")
+          print(f"platform wheel carries {', '.join(required)}")
+          PY
+
+          if SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" this-is-not-a-real-subcommand >/dev/null 2>&1; then
+            echo "::error::expected non-zero exit code from an invalid subcommand"
+            exit 1
+          fi
+
+      - name: Prove the fallback wheel resolves to the downloader
+        working-directory: release/pypi
+        run: |
+          set -euo pipefail
+          uv venv .smoke-fallback
+          if [ -x .smoke-fallback/bin/python ]; then
+            pybin=.smoke-fallback/bin/python
+            scythe_bin=.smoke-fallback/bin/scythe
+          else
+            pybin=.smoke-fallback/Scripts/python.exe
+            scythe_bin=.smoke-fallback/Scripts/scythe.exe
+          fi
+          uv pip install --python "$pybin" --no-index --no-deps dist-fallback/*.whl
+
+          "$pybin" -c 'from scythe_sql.cli import bundled_binary; assert bundled_binary() is None, "the fallback wheel must carry no binary"; print("fallback wheel carries no binary")'
+
+          # ~keep SCYTHE_SKIP_DOWNLOAD makes the downloader fail before any network
+          # ~keep access, so reaching its message proves the fallback wheel took the
+          # ~keep downloader path instead of finding a bundled binary.
+          cache="$RUNNER_TEMP/scythe-py-fallback-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+          set +e
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" --version 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the fallback wheel ran a binary without a platform wheel"
+            exit 1
+          fi
+          case "$output" in
+            *SCYTHE_SKIP_DOWNLOAD*) ;;
+            *)
+              echo "::error::the fallback wheel did not reach the downloader"
+              exit 1
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the fallback wheel reached the network despite SCYTHE_SKIP_DOWNLOAD"
             exit 1
           fi
 
   publish_npm:
     name: Publish npm
-    needs: [meta, release_assets, smoke_wrappers]
+    needs: [meta, finalize_release, smoke_wrappers]
     if: >-
       always() && needs.meta.result == 'success'
-      && needs.release_assets.result != 'failure'
       && needs.smoke_wrappers.result == 'success'
       && needs.meta.outputs.npm_exists != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # npm trusted publishing exchanges this OIDC token for a publish credential;
+      # no NODE_AUTH_TOKEN is used.
       id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      # ~keep pnpm publishes through npm's OIDC trusted publishing with no registry .npmrc.
+      - uses: xberg-io/actions/setup-mise@v1
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          mise-env: ci
+          tools: pnpm node=22
+          config-ref: ${{ github.sha }}
 
-      # ~keep OIDC trusted publishing needs npm >= 11.5.1, and Node 22 still bundles
-      # npm 10. `npm@latest` is npm 12, whose engines are
-      # `^22.22.2 || ^24.15.0 || >=26.0.0` -- satisfied only by the newest Node
-      # 22 patches, so it turns an unrelated setup-node resolution into an
-      # EBADENGINE failure. npm 11 is the newest line that runs on all of Node 22.
-      - name: Upgrade npm for OIDC trusted publishing support
-        run: npm install -g npm@11
+      - name: Download the published release archives
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # ~keep Fetch what is attached to the release rather than rebuilding, so the
+          # ~keep binaries in the platform packages are byte-identical to the archives
+          # ~keep the release checksums describe.
+          gh release download "${{ needs.meta.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'scythe-*.tar.gz' --pattern 'scythe-*.zip' --pattern 'scythe_*_checksums.txt' \
+            --dir artifacts --clobber
+          ls -l artifacts
 
-      - name: Set package version
+      - name: Set the release version on every npm manifest
         working-directory: release/npm
-        run: npm version "${{ needs.meta.outputs.version }}" --no-git-tag-version --allow-same-version
+        env:
+          # ~keep set-version.js stamps the umbrella, every platform package and the
+          # ~keep optionalDependencies pins, then refuses to finish unless they agree.
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: node set-version.js "$VERSION"
 
-      - name: Publish to npm
-        working-directory: release/npm
-        # This repository has no NPM_TOKEN, so publishing goes through npm's OIDC
-        # trusted publishing.
-        #
-        # NODE_AUTH_TOKEN must be empty AND unset: `setup-node` with a
-        # `registry-url` writes an .npmrc containing
-        # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}`, and with no such
-        # variable in the environment npm sends the literal unexpanded string as a
-        # token rather than falling through to OIDC. uncomment, ai-rulez and
-        # basemind all clear it the same way.
+      - name: Verify and stage the release archives into the platform packages
+        # Checks every archive against scythe_<version>_checksums.txt before unpacking.
+        env:
+          SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
+        run: ./release/npm/stage-binaries.sh --artifacts artifacts
+
+      - name: Publish the platform packages, then the umbrella package
         env:
           NODE_AUTH_TOKEN: ""
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
           unset NODE_AUTH_TOKEN
-          npm publish --provenance --access public
+          case "$VERSION" in
+            *-rc.* | *-beta* | *-alpha*) npm_tag=beta ;;
+            *) npm_tag=latest ;;
+          esac
+
+          publish_one() {
+            local dir="$1" name published status err
+            name="$(jq -r '.name' "$dir/package.json")"
+            [ "$(jq -r '.version' "$dir/package.json")" = "$VERSION" ] || {
+              echo "::error::$dir/package.json is not version $VERSION"
+              exit 1
+            }
+            # Skip a version a previous run already published; any lookup failure
+            # other than "package not found" stops the job.
+            err="$(mktemp)"
+            status=0
+            published="$(npm view "${name}@${VERSION}" version 2>"$err")" || status=$?
+            if [ "$status" -eq 0 ] && [ "$published" = "$VERSION" ]; then
+              echo "· ${name}@${VERSION} is already published; skipping"
+              return 0
+            fi
+            if [ "$status" -ne 0 ] && ! grep -q E404 "$err"; then
+              cat "$err" >&2
+              echo "::error::could not check whether ${name}@${VERSION} is published"
+              exit 1
+            fi
+            echo "→ publishing ${name}@${VERSION} (--tag ${npm_tag})"
+            pnpm publish "$dir" --provenance --access public --tag "$npm_tag" --no-git-checks
+          }
+
+          # Platform packages first: with `set -e` a failed one aborts the step
+          # before the umbrella is published, so `latest` never points at an
+          # umbrella whose pinned platform packages do not exist.
+          platforms=(release/npm/platforms/*/)
+          expected="$(jq -er '.optionalDependencies | length | select(. > 0)' release/npm/package.json)"
+          [ "${#platforms[@]}" -eq "$expected" ] || {
+            echo "::error::${#platforms[@]} platform packages, but the umbrella pins $expected"
+            exit 1
+          }
+          for dir in "${platforms[@]}"; do
+            publish_one "${dir%/}"
+          done
+          publish_one release/npm
 
   publish_pypi:
     name: Publish PyPI
-    needs: [meta, release_assets, smoke_wrappers]
+    needs: [meta, finalize_release, smoke_wrappers]
     if: >-
       always() && needs.meta.result == 'success'
-      && needs.release_assets.result != 'failure'
       && needs.smoke_wrappers.result == 'success'
       && needs.meta.outputs.pypi_exists != 'true'
     runs-on: ubuntu-latest
@@ -576,26 +1298,271 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v7
+      - uses: xberg-io/actions/setup-mise@v1
         with:
-          python-version: "3.12"
+          mise-env: ci
+          tools: uv python=3.12
+          config-ref: ${{ github.sha }}
 
-      - name: Set package version
+      - name: Set the release version
         working-directory: release/pypi
         run: python3 scripts/set_version.py "${{ needs.meta.outputs.version }}"
 
-      - name: Build
+      - name: Download the published release archives
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "${{ needs.meta.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'scythe-*.tar.gz' --pattern 'scythe-*.zip' --pattern 'scythe_*_checksums.txt' \
+            --dir artifacts --clobber
+          ls -l artifacts
+
+      - name: Build the platform wheels and the download-fallback wheel
+        # build_wheels.py checks every archive against the release checksums before unpacking.
+        env:
+          SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
         working-directory: release/pypi
-        run: uv build
+        run: |
+          set -euo pipefail
+          uv venv .build-venv
+          uv pip install --python .build-venv/bin/python build hatchling
+          .build-venv/bin/python build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --out dist
+          # Four platform wheels plus the py3-none-any fallback; no sdist.
+          count="$(find dist -maxdepth 1 -name '*.whl' | wc -l)"
+          [ "$count" -eq 5 ] || {
+            echo "::error::expected 5 wheels, built $count"
+            exit 1
+          }
+          if find dist -maxdepth 1 -name '*.tar.gz' | grep -q .; then
+            echo "::error::release/pypi/dist must not contain an sdist"
+            exit 1
+          fi
+          ls -l dist
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        # Trusted publishing (OIDC). skip-existing lets a re-run finish a partially
+        # uploaded release.
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: release/pypi/dist
-          # The meta job's pypi_exists probe is a single check with a race window
-          # against index propagation and re-runs. Without this, an upload that
-          # loses that race fails the job with a 400 instead of no-opping.
           skip-existing: true
+
+  package_plugins:
+    name: Package plugins
+    needs: [meta, finalize_release]
+    # ~keep Plugins attach to the published release, so they wait for it to be complete.
+    if: always() && needs.finalize_release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Install ai-rulez
+        uses: xberg-io/actions/setup-ai-rulez@v1
+      - name: Verify the target release version matches the plugin
+        env:
+          PLUGIN_RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: python3 scripts/sync_plugin_version.py --expect "${PLUGIN_RELEASE_TAG#v}"
+      - name: Verify public skill exports
+        run: python3 scripts/sync_public_skills.py --check
+      - name: Package all supported plugin runtimes
+        uses: xberg-io/actions/package-ai-rulez-plugin@v1
+        with:
+          tag: ${{ github.sha }}
+          cursor-marketplace: "true"
+          config-directory: .ai-rulez
+          version-sync-script: scripts/sync_plugin_version.py
+      - name: Archive verified runtime bundles and marketplace indexes
+        shell: bash
+        env:
+          PLUGIN_TAG: ${{ needs.meta.outputs.tag }}
+          PLUGIN_PRODUCT: scythe
+        run: |
+          set -euo pipefail
+          test -n "$PLUGIN_TAG"
+          bundle="dist/${PLUGIN_PRODUCT}-plugins-${PLUGIN_TAG//\//-}.tar.gz"
+          tar --sort=name --mtime="@$(git show -s --format=%ct HEAD)" \
+            --owner=0 --group=0 --numeric-owner -cf - -C dist/plugin . | gzip -n > "$bundle"
+          (cd dist && sha256sum "$(basename "$bundle")") > "$bundle.sha256"
+      - name: Attach verified plugin archive and metadata
+        uses: xberg-io/actions/upload-release-assets@v1
+        with:
+          tag: ${{ needs.meta.outputs.tag }}
+          assets: |
+            dist/*-plugins-*.tar.gz
+            dist/*-plugins-*.tar.gz.sha256
+
+  publish_plugin_npm:
+    name: Publish OpenCode and Pi plugin to npm
+    needs: [meta, package_plugins]
+    if: always() && needs.package_plugins.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      # ~keep publish-npm below writes its own registry auth (OIDC first), so node needs no registry-url.
+      - uses: xberg-io/actions/setup-mise@v1
+        with:
+          mise-env: ci
+          tools: node=24
+      - name: Install ai-rulez
+        uses: xberg-io/actions/setup-ai-rulez@v1
+      - name: Verify plugin versions and generated resources before publishing
+        env:
+          VERSION: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_plugin_version.py --expect "${VERSION#v}"
+          python3 scripts/sync_public_skills.py --check
+          ai-rulez verify --plugin
+      - name: Verify packed OpenCode and Pi resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack_dir="$(mktemp -d)"
+          npm pack ./plugin --ignore-scripts --json --pack-destination "$pack_dir" > "$pack_dir/pack.json"
+          node - "$pack_dir/pack.json" <<'NODE'
+          const fs = require('node:fs');
+          const pkg = require('./plugin/package.json');
+          const packed = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (packed.length !== 1) throw new Error('Expected exactly one packed plugin');
+          const files = packed[0].files.map(file => file.path);
+          if (!files.includes(pkg.exports['.'].replace(/^\.\//, ''))) {
+            throw new Error('OpenCode entry point was not packed');
+          }
+          for (const resource of pkg.files) {
+            // npm files is an allowlist; optional README entries may be absent. ~keep
+            if (!fs.existsSync(`plugin/${resource}`)) continue;
+            if (resource.endsWith('/')) {
+              if (!files.some(file => file.startsWith(resource))) throw new Error(`Empty bundled directory: ${resource}`);
+            } else if (!files.includes(resource.replace(/^\.\//, ''))) {
+              throw new Error(`Declared package file was not packed: ${resource}`);
+            }
+          }
+          if (pkg.files.includes('scripts/') && !files.includes('scripts/mcp-launch.sh')) {
+            throw new Error('The packaged MCP launcher is missing');
+          }
+          for (const skill of pkg.pi.skills) {
+            if (!files.includes(`${skill.replace(/^\.\//, '')}/SKILL.md`)) throw new Error(`Missing installed skill: ${skill}`);
+          }
+          if (!pkg.keywords.includes('pi-package') || !pkg.pi.skills.length) {
+            throw new Error('Missing Pi package metadata');
+          }
+          for (const resource of [...pkg.pi.skills, ...pkg.pi.prompts]) {
+            const relative = resource.replace(/^\.\//, '').replace(/\/$/, '');
+            if (!files.some(path => path === relative || path.startsWith(`${relative}/`))) {
+              throw new Error(`Declared Pi resource was not packed: ${resource}`);
+            }
+          }
+          console.log(`Verified ${files.length} packed files and ${pkg.pi.skills.length} Pi skills`);
+          NODE
+      - name: Check the exact npm version before publishing
+        id: npm-version
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          package = json.loads(Path('plugin/package.json').read_text())
+          if package['version'] != os.environ['RELEASE_TAG'].removeprefix('v'):
+              raise SystemExit('npm package version does not match the requested version')
+          name = quote(package['name'], safe='')
+          version = quote(package['version'], safe='')
+          url = f'https://registry.npmjs.org/{name}/{version}'
+          try:
+              with urlopen(url, timeout=30) as response:
+                  published = json.load(response)
+              if (published.get('name'), published.get('version')) != (package['name'], package['version']):
+                  raise SystemExit('Unexpected npm registry package identity')
+              exists = True
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              exists = False
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"published={str(exists).lower()}\n")
+          status = 'already published; skipping' if exists else 'not published'
+          print(f"{package['name']}@{package['version']}: {status}")
+          PYCODE
+      - name: Publish verified npm package
+        if: steps.npm-version.outputs.published != 'true'
+        uses: xberg-io/actions/publish-npm@v1
+        with:
+          expected-version: ${{ needs.meta.outputs.tag }}
+          package-dir: plugin
+          access: public
+          npm-tag: ${{ contains(needs.meta.outputs.tag, '-') && 'next' || 'latest' }}
+          provenance: "true"
+
+  publish_plugin_pypi:
+    name: Publish Hermes plugin to PyPI
+    needs: [meta, package_plugins]
+    if: always() && needs.package_plugins.result == 'success'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Install ai-rulez
+        uses: xberg-io/actions/setup-ai-rulez@v1
+      - name: Verify plugin versions and generated resources before publishing
+        env:
+          VERSION: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_plugin_version.py --expect "${VERSION#v}"
+          python3 scripts/sync_public_skills.py --check
+          ai-rulez verify --plugin
+      - uses: xberg-io/actions/setup-mise@v1
+        with:
+          tools: uv python
+      - name: Read the verified Hermes package version
+        id: wheel-version
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          uv run --no-project --with packaging==25.0 python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          from packaging.version import Version
+
+          project = tomllib.loads(Path('plugin/.hermes/package/pyproject.toml').read_text())['project']
+          if project['name'] != 'scythe-hermes-plugin' or not project['version']:
+              raise SystemExit('Missing or unexpected Hermes package identity')
+          core = os.environ['RELEASE_TAG'].removeprefix('v')
+          expected = str(Version(core))
+          if project['version'] != expected:
+              raise SystemExit('Hermes PEP 440 version does not match the requested release')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"version={project['version']}\n")
+          PY
+      - name: Build Hermes wheel
+        run: uv build --wheel --out-dir dist-hermes plugin/.hermes/package
+      - name: Publish verified Hermes wheel
+        uses: xberg-io/actions/publish-pypi@v1
+        with:
+          expected-version: ${{ steps.wheel-version.outputs.version }}
+          packages-dir: dist-hermes

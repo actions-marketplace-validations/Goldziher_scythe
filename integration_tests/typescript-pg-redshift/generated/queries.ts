@@ -1,4 +1,4 @@
-// scythe:provenance v=0.18.2 backend=typescript-pg engine=redshift schema=sch2:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.23.0 backend=typescript-pg engine=redshift schema=sch3:a4457eae974a6707 queries=q1:1d594d539783fc08 options=opt1:cbf29ce484222325
 import type { PoolClient } from "pg";
 
 
@@ -13,7 +13,7 @@ export interface CreateOrderRow {
 
 /** Fetch a single CreateOrderRow. */
 export async function createOrder(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 	total: string,
 	notes: string | null,
@@ -41,7 +41,7 @@ export interface GetOrdersByUserRow {
 
 /** Fetch all GetOrdersByUserRow rows. */
 export async function getOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrdersByUserRow[]> {
 	const { rows } = await client.query<GetOrdersByUserRow>(
@@ -58,7 +58,7 @@ export interface GetOrderTotalRow {
 
 /** Fetch a single GetOrderTotalRow. */
 export async function getOrderTotal(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrderTotalRow> {
 	const { rows } = await client.query<GetOrderTotalRow>(
@@ -74,7 +74,7 @@ export async function getOrderTotal(
 
 /** Execute a query and return the number of affected rows. */
 export async function deleteOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<number> {
 	const result = await client.query(
@@ -95,7 +95,7 @@ export interface GetUserByIdRow {
 
 /** Fetch a single GetUserByIdRow. */
 export async function getUserById(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserByIdRow> {
 	const { rows } = await client.query<GetUserByIdRow>(
@@ -120,7 +120,7 @@ export interface ListActiveUsersRow {
 
 /** Fetch all ListActiveUsersRow rows. */
 export async function listActiveUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: string,
 ): Promise<ListActiveUsersRow[]> {
 	const { rows } = await client.query<ListActiveUsersRow>(
@@ -143,7 +143,7 @@ export interface CreateUserRow {
 
 /** Fetch a single CreateUserRow. */
 export async function createUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	name: string,
 	email: string | null,
 	status: string,
@@ -163,8 +163,8 @@ RETURNING id, name, email, status, created_at`,
 
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
-	client: PoolClient,
-	email: string,
+	client: Pick<PoolClient, "query">,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	await client.query(
@@ -175,7 +175,7 @@ export async function updateUserEmail(
 
 /** Execute a query returning no rows. */
 export async function deleteUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<void> {
 	await client.query(`DELETE FROM users WHERE id = $1`, [id]);
@@ -190,7 +190,7 @@ export interface SearchUsersRow {
 
 /** Fetch all SearchUsersRow rows. */
 export async function searchUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: string,
 ): Promise<SearchUsersRow[]> {
 	const { rows } = await client.query<SearchUsersRow>(

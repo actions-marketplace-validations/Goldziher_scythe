@@ -1,6 +1,6 @@
 """Archive extraction: locate and unpack the scythe binary by basename.
 
-The archive also contains LICENSE/README (goreleaser default), so callers
+The archive also contains LICENSE/README (release archive default), so callers
 must not assume a fixed path inside the archive -- search by basename.
 """
 
@@ -57,7 +57,7 @@ def write_binary_atomically(dest_path: Path, data: bytes) -> None:
             os.fsync(handle.fileno())
         if os.name != "nt":
             make_executable(tmp_path)
-        os.replace(tmp_path, dest_path)
+        tmp_path.replace(dest_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 

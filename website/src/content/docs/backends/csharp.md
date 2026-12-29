@@ -39,7 +39,7 @@ then a single `public static class Queries { ... }` wrapping every row record an
 (`integration_tests/csharp-npgsql/generated/queries.cs:1-6`):
 
 ```csharp
-// scythe:provenance v=0.18.2 backend=csharp-npgsql engine=postgresql schema=sch1:2e813606acee8b51 queries=q1:9c4e1f77a0b3d582
+// scythe:provenance v=0.23.0 backend=csharp-npgsql engine=postgresql schema=sch1:2e813606acee8b51 queries=q1:9c4e1f77a0b3d582
 #nullable enable
 
 using Npgsql;
@@ -71,14 +71,14 @@ named-argument -- see the `:one` example below.
 There is no `CancellationToken` parameter anywhere in the generated API -- no backend source file
 emits one.
 
-### `:one` -- returns `Task<Row?>`, null on no rows
+### `:one` -- returns `Task<Row>`, throws on no rows
 
 ```csharp
-public static async Task<GetUserRow?> GetUser(NpgsqlConnection conn, int id) {
+public static async Task<GetUserRow> GetUser(NpgsqlConnection conn, int id) {
     await using var cmd = new NpgsqlCommand("SELECT id, name, email, created_at FROM users WHERE id = @p1", conn);
     cmd.Parameters.AddWithValue("p1", id);
     await using var reader = await cmd.ExecuteReaderAsync();
-    if (!await reader.ReadAsync()) return null;
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("GetUser expected exactly one row but found none");
     return new GetUserRow(
         reader.GetInt32(0),
         reader.GetString(1),

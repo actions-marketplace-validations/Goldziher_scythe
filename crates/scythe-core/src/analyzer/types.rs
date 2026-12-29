@@ -1,4 +1,6 @@
+use super::expressions::MYSQL_INTEGER_DECIMAL;
 use crate::parser::{CustomAnnotation, QueryCommand};
+use crate::variants::VariantSpec;
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -27,7 +29,9 @@ pub struct AnalyzedQuery {
     pub composites: Vec<CompositeInfo>,
     /// Enum type definitions needed by this query
     pub enums: Vec<EnumInfo>,
-    /// Parameter names marked @optional — triggers SQL rewriting in codegen
+    /// Names of the parameters marked @optional, as they appear in `params` (after
+    /// duplicate names are renamed, so each names exactly one parameter) — triggers
+    /// SQL rewriting in codegen
     pub optional_params: Vec<String>,
     /// Grouping configuration for :grouped queries
     pub group_by: Option<GroupByConfig>,
@@ -47,6 +51,48 @@ pub struct AnalyzedQuery {
     /// computed over the serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub nested_structs: Vec<NestedStructInfo>,
+    /// The row type name declared with `-- @row <TypeName>`, shared by every query that names it.
+    ///
+    /// `#[serde(default)]` so payloads serialized before this field existed keep
+    /// deserializing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub row_name: Option<String>,
+    /// Parameters whose type rests only on a literal, in position order. See
+    /// [`WeakParam`]. `#[serde(default)]` so payloads serialized before this
+    /// field existed keep deserializing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub weak_params: Vec<WeakParam>,
+    /// The `-- @variants` the query declares, empty for an ordinary query.
+    ///
+    /// When non-empty, `sql` is the template whose `{{name}}` markers a backend
+    /// replaces with the option chosen for the same-named variant, and every
+    /// combination has been analyzed to the identical `columns` and `params`.
+    ///
+    /// `#[serde(default)]` for the same reason as `nested_structs`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub variants: Vec<VariantSpec>,
+}
+
+/// A parameter whose type is a guess: the only evidence for it is the default
+/// type of a literal it is compared with (`$1 > 0` types `$1` as an integer),
+/// not a column, a cast, an insert target or an annotation.
+///
+/// A parameter that is also bound to a column, cast or annotated type is not
+/// weak: that evidence pins it. Every other context that leaves a parameter
+/// without a type (`$1 IS NULL`, `lower($1)`, `$1 || $2`) fails analysis with
+/// `UNRESOLVED_TYPE` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WeakParam {
+    /// The 1-based position of the parameter in [`AnalyzedQuery::params`].
+    pub position: i64,
+    /// The SQL text of the literal the type was taken from, e.g. `0` or `'x'`.
+    pub literal: String,
+    /// The placeholder token the analyzer saw at the place the literal types:
+    /// `$N`, or `?` for a positional placeholder. Oracle's `:N` and MSSQL's
+    /// `@pN` reach the analyzer as `$N`, so they appear here as `$N`; every
+    /// `?` is the same token, so [`WeakParam::position`] tells them apart.
+    pub placeholder: String,
 }
 
 impl AnalyzedQuery {
@@ -142,12 +188,12 @@ pub struct NestedFieldInfo {
 /// `neutral_type` with the resolved name.
 ///
 /// `id` is producer-assigned and must be unique within one `analyze()` call.
-/// `build_scope_from_from`'s derived-subquery path bubbles a sub-analyzer's
+/// `build_from_scope`'s derived-subquery path bubbles a sub-analyzer's
 /// `pending_nested` up to its parent (mirroring how it already bubbles
-/// `params`/`type_errors`/`positional_param_counter`); a future producer
-/// that assigns ids from a plain per-`Analyzer` counter must thread that
-/// counter through the sub-analyzer the same way `positional_param_counter`
-/// already is, or ids can collide across a subquery boundary.
+/// `params`/`type_errors`); a future producer that assigns ids from a plain
+/// per-`Analyzer` counter must thread that counter through the sub-analyzer
+/// the same way `next_nested_id` already is, or ids can collide across a
+/// subquery boundary.
 #[derive(Debug, Clone)]
 pub(super) struct PendingNestedStruct {
     pub(super) id: u32,
@@ -159,6 +205,18 @@ pub(super) struct PendingNestedStruct {
 pub struct EnumInfo {
     pub sql_name: String,
     pub values: Vec<String>,
+}
+
+/// The select item a result column came from, where the column's own name does
+/// not say it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectOrigin {
+    /// The position of the wildcard item that expanded into the column, and the
+    /// alias of the source it was read from.
+    pub wildcard: Option<(usize, String)>,
+    /// The name the database gives the column, when another column of that
+    /// name made scythe add a suffix.
+    pub renamed_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -203,6 +261,21 @@ pub struct AnalyzedColumn {
     /// serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_relation: Option<String>,
+    /// Whether the column is non-null by scythe's inference only: an
+    /// expression, a view column, a set operation or a `@nonnull` override.
+    /// The database describes it as nullable, so a driver that reads
+    /// nullability from there (rust-sqlx) has to be told. Omitted from the
+    /// serialized form when `false`, which leaves those content hashes unchanged.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
+    pub inferred_not_null: bool,
+    /// Whether a column of the query's `FROM` has this output column's name, so
+    /// that `GROUP BY name` means the input column.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
+    pub shadows_input: bool,
+    /// How the column relates to the select item that produced it, for a
+    /// generator that rewrites that item. Not serialized.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub origin: SelectOrigin,
     /// Whether this column's projected expression is, after stripping only
     /// parentheses/unary sign, a bare `?`/`$N` placeholder or a literal `NULL`
     /// with no `CAST`, comparison, `COALESCE`, or other typed context to
@@ -236,6 +309,14 @@ pub struct AnalyzedColumn {
     /// requires every field to be visible at the call site.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub untyped_literal: bool,
+    /// Whether the output column's name came from a quoted SQL identifier.
+    ///
+    /// A quoted identifier keeps its literal casing at runtime (a driver
+    /// returns the label exactly as written), so a field-case transform must
+    /// not rename it -- `SELECT "createdAt"` is keyed `createdAt` by
+    /// node-postgres, not `created_at` (#296).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quoted: bool,
 }
 
 impl AnalyzedColumn {
@@ -257,7 +338,11 @@ impl AnalyzedColumn {
             nullable_before_join: type_info.nullable_before_join,
             sql_type,
             source_relation: type_info.source_relation,
+            inferred_not_null: !type_info.nullable && !type_info.database_not_null,
+            shadows_input: false,
+            origin: SelectOrigin::default(),
             untyped_literal: type_info.untyped_literal,
+            quoted: false,
         }
     }
 }
@@ -287,6 +372,18 @@ pub struct AnalyzedParam {
     /// serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_relation: Option<String>,
+    /// The PostgreSQL type the server gives this parameter when it is one no driver binds as
+    /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
+    /// cast. Also `json[]`, `cidr[]` and `macaddr[]`, whose neutral types cover `jsonb[]` and
+    /// `inet[]` too. For an enum or composite declared with a quoted name, it is that name as a cast
+    /// has to spell it. For a parameter compared with or stored into `citext` it is that type,
+    /// through any domain, which codegen casts to. For a MySQL or `MariaDB` parameter whose values a
+    /// signed 64-bit integer does not cover, `bigint unsigned` or
+    /// [`MYSQL_INTEGER_DECIMAL`](super::MYSQL_INTEGER_DECIMAL).
+    /// `None` otherwise, and omitted from the serialized form then, which leaves
+    /// existing content hashes unchanged.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub sql_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +392,50 @@ pub(super) struct ScopeSource {
     pub(super) table_name: String,
     pub(super) columns: Vec<ScopeColumn>,
     pub(super) nullable_from_join: bool,
+    /// Columns the dialect provides without declaring them (SQLite `rowid`,
+    /// PostgreSQL `ctid`). Resolvable by name, but never part of `*`, and only
+    /// after every declared column of the scope has been tried. Empty for
+    /// everything but a catalog base table.
+    pub(super) implicit_columns: Vec<ScopeColumn>,
+    /// The columns `USING` or `NATURAL` merged with a relation joined before,
+    /// so that a bare reference to one is not ambiguous.
+    pub(super) merged: Vec<String>,
+    /// Built by a function in `FROM`, whose column list scythe may not know in full.
+    pub(super) from_function: bool,
+    /// Reachable only through its name, as `excluded` is.
+    pub(super) qualified_only: bool,
+}
+
+impl ScopeSource {
+    /// A source with declared columns only. Implicit columns are added with
+    /// [`ScopeSource::with_implicit_columns`].
+    pub(super) fn new(
+        alias: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<ScopeColumn>,
+        nullable_from_join: bool,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            table_name: table_name.into(),
+            columns,
+            nullable_from_join,
+            implicit_columns: Vec::new(),
+            merged: Vec::new(),
+            from_function: false,
+            qualified_only: false,
+        }
+    }
+
+    pub(super) fn built_by_function(mut self) -> Self {
+        self.from_function = true;
+        self
+    }
+
+    pub(super) fn with_implicit_columns(mut self, implicit_columns: Vec<ScopeColumn>) -> Self {
+        self.implicit_columns = implicit_columns;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +452,21 @@ pub(super) struct ScopeColumn {
     /// `jsonb_each`'s `key`/`value`) never originate a bare literal, so both
     /// leave this `false`.
     pub(super) untyped_literal: bool,
+    /// Whether this column's name came from a quoted SQL identifier. Carried
+    /// through scope construction so a quoted `SELECT *` column keeps its
+    /// literal casing instead of being field-case-transformed (#296).
+    pub(super) quoted: bool,
+    /// Whether `sql_type` is a type some relation declares for this column (a
+    /// catalog column, or a bare reference to one through a derived table or
+    /// CTE), as opposed to the neutral type of a computed or synthetic value.
+    /// An untyped quoted literal is validated only against a declared type.
+    pub(super) declared: bool,
+    /// Whether the database itself reports this column `NOT NULL`: a table
+    /// column so declared, or a bare reference to one.
+    pub(super) database_not_null: bool,
+    /// The name the database gives a wildcard over this column, where only its case differs
+    /// from `name`.
+    pub(super) label: Option<String>,
 }
 
 impl ScopeColumn {
@@ -325,7 +481,21 @@ impl ScopeColumn {
             neutral_type,
             base_nullable,
             untyped_literal: false,
+            quoted: false,
+            declared: false,
+            database_not_null: false,
+            label: None,
         }
+    }
+
+    pub(super) fn with_database_not_null(mut self, database_not_null: bool) -> Self {
+        self.database_not_null = database_not_null;
+        self
+    }
+
+    pub(super) fn with_label(mut self, label: Option<&str>) -> Self {
+        self.label = label.map(str::to_string);
+        self
     }
 
     /// Build a scope column backed by a real catalog column, preserving its
@@ -335,6 +505,7 @@ impl ScopeColumn {
         sql_type: impl Into<String>,
         neutral_type: impl Into<String>,
         base_nullable: bool,
+        quoted: bool,
     ) -> Self {
         Self {
             name: name.into(),
@@ -342,6 +513,10 @@ impl ScopeColumn {
             neutral_type: neutral_type.into(),
             base_nullable,
             untyped_literal: false,
+            quoted,
+            declared: true,
+            database_not_null: false,
+            label: None,
         }
     }
 
@@ -353,6 +528,12 @@ impl ScopeColumn {
     /// boundary. Used everywhere a derived table's or CTE's output columns
     /// are folded back into a `ScopeColumn` list; a real catalog column never
     /// goes through this constructor.
+    ///
+    /// The column stays declared when it is a bare reference to a declared
+    /// column: it has an owning relation, and its raw type differs from its
+    /// neutral type, which a computed or synthetic value's does not. A
+    /// pass-through column whose declared type is spelled like its neutral
+    /// type (`uuid`) is treated as computed and its literals go unchecked.
     pub(super) fn from_analyzed_column(col: &AnalyzedColumn) -> Self {
         Self {
             name: col.name.clone(),
@@ -360,6 +541,14 @@ impl ScopeColumn {
             neutral_type: col.neutral_type.clone(),
             base_nullable: col.nullable,
             untyped_literal: col.untyped_literal,
+            quoted: col.quoted,
+            declared: col.source_relation.is_some() && col.sql_type != col.neutral_type,
+            database_not_null: !col.nullable && !col.inferred_not_null,
+            label: col
+                .origin
+                .renamed_from
+                .clone()
+                .filter(|label| label.eq_ignore_ascii_case(&col.name)),
         }
     }
 }
@@ -369,6 +558,23 @@ pub(super) struct Scope {
     pub(super) sources: Vec<ScopeSource>,
 }
 
+/// A `JOIN ... ON <predicate>` of a `FROM` list and the sources of the
+/// [`FromScope`] it can see: the relations of the join and everything joined
+/// before it within the same parenthesised group or comma-separated item,
+/// including the join's own right side.
+#[derive(Debug)]
+pub(super) struct JoinOn<'q> {
+    pub(super) predicate: &'q Expr,
+    pub(super) sources: Range<usize>,
+}
+
+/// The scope a `FROM` list builds, and its `ON` predicates in source order.
+#[derive(Debug)]
+pub(super) struct FromScope<'q> {
+    pub(super) scope: Scope,
+    pub(super) joins: Vec<JoinOn<'q>>,
+}
+
 /// Tracked parameter info during analysis
 #[derive(Debug, Clone)]
 pub(super) struct ParamInfo {
@@ -376,8 +582,33 @@ pub(super) struct ParamInfo {
     pub(super) name: Option<String>,
     pub(super) neutral_type: Option<String>,
     pub(super) nullable: bool,
+    /// Some use of the placeholder writes it to a `NOT NULL` column, so it
+    /// stays non-nullable whatever else accepts NULL.
+    pub(super) required: bool,
     /// See [`AnalyzedParam::source_relation`]; carried through unchanged into the public type.
     pub(super) source_relation: Option<String>,
+    /// The literal that is the only evidence for `neutral_type`, cleared once a
+    /// column, cast or annotation also binds the parameter. See [`WeakParam`].
+    pub(super) literal_evidence: Option<LiteralEvidence>,
+}
+
+/// The literal a parameter's type was taken from, and the placeholder that
+/// meets it.
+#[derive(Debug, Clone)]
+pub(super) struct LiteralEvidence {
+    /// The SQL text of the literal, e.g. `0` or `'x'`.
+    pub(super) literal: String,
+    /// The placeholder as written, e.g. `$1` or `?`.
+    pub(super) placeholder: String,
+}
+
+impl LiteralEvidence {
+    pub(super) fn new(placeholder: &str, literal: &Expr) -> Self {
+        Self {
+            literal: literal.to_string(),
+            placeholder: placeholder.to_string(),
+        }
+    }
 }
 
 /// Result of inferring an expression's type
@@ -416,12 +647,23 @@ pub(super) struct TypeInfo {
     /// typed wrapper (`CAST`, a comparison, `COALESCE`, `widen_type_info`, ...)
     /// clears it the moment it builds a fresh `TypeInfo` around the value.
     pub(super) untyped_literal: bool,
+    /// The SQL type an untyped quoted literal compared with this value is read
+    /// as, when it is certain: the declared type of a catalog column (or of a
+    /// bare reference to one through a derived table or CTE), or the target of
+    /// an explicit cast. `None` for a computed value (arithmetic, an
+    /// aggregate, `COALESCE`, ...), whose neutral type is only an estimate: a
+    /// literal compared with it is never rejected.
+    pub(super) declared_type: Option<String>,
+    /// See [`ScopeColumn::database_not_null`]. Cleared by every expression but
+    /// a bare column reference.
+    pub(super) database_not_null: bool,
 }
 
 impl TypeInfo {
     pub(super) fn new(neutral_type: impl Into<String>, nullable: bool) -> Self {
         let neutral_type = neutral_type.into();
         Self {
+            declared_type: None,
             sql_type: None,
             neutral_type,
             nullable,
@@ -429,6 +671,7 @@ impl TypeInfo {
             nullable_before_join: nullable,
             source_relation: None,
             untyped_literal: false,
+            database_not_null: false,
         }
     }
 
@@ -461,7 +704,43 @@ impl TypeInfo {
             nullable_before_join: base_nullable,
             source_relation: Some(source_table.to_string()),
             untyped_literal,
+            declared_type: None,
+            database_not_null: false,
         }
+    }
+
+    /// The neutral type of a parameter compared with this value: an integer for a `DECIMAL`
+    /// that only holds integers, which no `float64` parameter binds exactly.
+    pub(super) fn param_neutral_type(&self) -> &str {
+        if self.sql_type.as_deref() == Some(MYSQL_INTEGER_DECIMAL) {
+            "int64"
+        } else {
+            &self.neutral_type
+        }
+    }
+
+    /// This value with [`ScopeColumn::database_not_null`] of the column it reads.
+    pub(super) fn with_database_not_null(mut self, database_not_null: bool) -> Self {
+        self.database_not_null = database_not_null;
+        self
+    }
+
+    /// This value with `declared_type` as the type an untyped literal is read as.
+    pub(super) fn with_declared_type(mut self, declared_type: impl Into<String>) -> Self {
+        self.declared_type = Some(declared_type.into());
+        self
+    }
+
+    /// This value with no declared type: it is now an estimate.
+    pub(super) fn computed(mut self) -> Self {
+        self.declared_type = None;
+        self
+    }
+
+    /// This value with the SQL type `sql_type`, when one is known.
+    pub(super) fn with_sql_type(mut self, sql_type: Option<String>) -> Self {
+        self.sql_type = sql_type;
+        self
     }
 
     pub(super) fn unknown() -> Self {
@@ -481,10 +760,16 @@ impl TypeInfo {
     }
 }
 
-use ahash::AHashMap;
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use ahash::{AHashMap, AHashSet};
+use sqlparser::ast::Expr;
 use sqlparser::tokenizer::Span;
 
 use crate::catalog::Catalog;
+use crate::errors::ScytheError;
 
 pub(super) struct Analyzer<'a> {
     pub(super) catalog: &'a Catalog,
@@ -493,39 +778,114 @@ pub(super) struct Analyzer<'a> {
     pub(super) ctes: AHashMap<String, Vec<ScopeColumn>>,
     /// Collected type errors during analysis
     pub(super) type_errors: Vec<String>,
-    /// Auto-incrementing counter for MySQL `?` positional placeholders
-    pub(super) positional_param_counter: i64,
+    /// Defects in scythe itself found while analyzing (the placeholder collector
+    /// and the analyzer disagreeing about the statement), as opposed to
+    /// problems in the user's SQL, which go to `type_errors`. `analyze()`
+    /// returns the first one ahead of any `type_errors`.
+    pub(super) internal_errors: Vec<ScytheError>,
+    /// Errors of nested analyses (a subquery in `WHERE`, `ON` or a projection)
+    /// reached from a walk that cannot return one. `analyze()` returns the first,
+    /// ahead of any `type_errors`, with the code the nested analysis gave it.
+    pub(super) nested_errors: Vec<ScytheError>,
+    /// The marker types of the column references that resolved to nothing or to
+    /// several columns. A cast, function or predicate gives its result a type of
+    /// its own, so the marker does not survive to the output column; `analyze()`
+    /// reads this list instead.
+    pub(super) column_errors: RefCell<Vec<String>>,
+    /// See [`super::non_columns::non_column_identifiers`].
+    pub(super) non_columns: Rc<AHashSet<Span>>,
+    /// The output columns the clause being analyzed may name, where the
+    /// dialect allows it (`HAVING n > 1`).
+    pub(super) visible_aliases: Vec<(String, TypeInfo)>,
+    /// Whether comparing two columns of incomparable types is a
+    /// `type_errors` entry. Off while the `ON` predicates of a `FROM` list are
+    /// walked for their placeholders (they were never type-checked, and legal
+    /// joins compare columns of differing types); a subquery inside such a
+    /// predicate is walked under the same setting.
+    pub(super) report_operator_mismatch: bool,
     /// Nested-struct definitions awaiting phase-2 naming. See
     /// [`PendingNestedStruct`].
     pub(super) pending_nested: Vec<PendingNestedStruct>,
     /// Auto-incrementing counter assigning `PendingNestedStruct::id`.
-    /// Threaded into a derived-subquery sub-analyzer and back (mirroring
-    /// `positional_param_counter`) so ids stay unique across a subquery
-    /// boundary once `pending_nested` is bubbled up.
+    /// Threaded into a derived-subquery sub-analyzer and back so ids stay
+    /// unique across a subquery boundary once `pending_nested` is bubbled up.
     pub(super) next_nested_id: u32,
-    /// Memoizes the position already assigned to a `?` occurrence, keyed by
-    /// that occurrence's source span. A single placeholder AST node is
-    /// visited twice per projection expression -- once by
-    /// `collect_params_from_where`, once by `infer_expr_type` -- and `?` has
-    /// no explicit position to make that idempotent the way `$N` is, so
-    /// without this memo the second visit mints a brand-new position and
-    /// the query reports the wrong parameter count (#170). Keyed by
-    /// [`Span`] rather than an occurrence index because `sqlparser` (see
-    /// `Parser::try_with_sql` -> `Tokenizer::tokenize_with_location`)
-    /// always tokenizes with real line/column locations, so every `?` in
-    /// parsed SQL carries a distinct, stable span. `Span::empty()` --
-    /// which only synthetic/test AST nodes carry, never output from
-    /// `Parser::parse_sql` -- deliberately bypasses this memo (see
-    /// `resolve_placeholder_position`) rather than being treated as a
-    /// valid key, since every such node would otherwise collapse onto the
-    /// same entry. Starts empty and is extended (not overwritten) across
-    /// a derived-subquery sub-analyzer boundary, the same way
-    /// `pending_nested` is: a subquery's placeholder spans live in a
-    /// disjoint region of the source text, so merging can never collide.
+    /// The `?` occurrences that were given a position, keyed by source span.
+    /// A single placeholder AST node is visited twice per projection
+    /// expression -- once by `collect_params_from_where`, once by
+    /// `infer_expr_type` -- so this also makes resolving it idempotent (#170),
+    /// and it is what `reject_unbound_placeholders` reads to find a `?` that
+    /// was never bound. Keyed by [`Span`] because `sqlparser` always tokenizes
+    /// with real line/column locations, so every `?` in parsed SQL carries a
+    /// distinct, stable span. Extended (not overwritten) across a
+    /// derived-subquery sub-analyzer boundary: a subquery's spans are disjoint
+    /// from the outer query's.
     pub(super) resolved_placeholders: AHashMap<Span, i64>,
+    /// The position of every `?` of the statement: its rank in source order,
+    /// the order the generated code binds them in. Numbering by rank instead
+    /// of by visit order keeps it right wherever the analyzer walks a clause
+    /// out of source order (derived tables, `ON` predicates, `UPDATE ... FROM`
+    /// before `SET`). Shared, not copied, with derived-subquery sub-analyzers.
+    /// A `?` whose span has no rank is an internal error, never a guess.
+    pub(super) positional_ranks: Rc<AHashMap<Span, i64>>,
+    /// Output-column neutral-type overrides from `-- @type <col> = <neutral>`
+    /// annotations, keyed by the column name the annotation targets. Applied
+    /// before unresolved-column rejection so the escape hatch can rescue a
+    /// column the analyzer could not type on its own (#300).
+    pub(super) type_overrides: AHashMap<String, String>,
+    /// Neutral types declared for a parameter with `-- @type $N = <type>`, by
+    /// position. A bare placeholder with a declaration is typed by it where it
+    /// is projected, so the output column does not need a cast.
+    pub(super) param_type_overrides: AHashMap<i64, String>,
+    /// Outer query scopes visible to the subquery being analyzed, innermost
+    /// last. A column that does not resolve in the subquery's own scope
+    /// resolves against these, so a correlated reference types its placeholders.
+    pub(super) outer_scopes: Vec<Scope>,
+    /// Whether the placeholders registered now are the value of a write to a
+    /// `NOT NULL` column, which no other use of the placeholder can make
+    /// nullable.
+    pub(super) requires_value: bool,
+    /// Placeholders whose NULL leaves the statement nothing to match, so
+    /// passing one to a schema function does not make it nullable.
+    pub(super) filtering_params: AHashSet<i64>,
+    /// The internal PostgreSQL type the server gives a parameter, by position. See
+    /// [`AnalyzedParam::sql_type`].
+    pub(super) param_sql_types: AHashMap<i64, String>,
+    /// Position and name of each placeholder that is the left operand of a
+    /// `LIKE`. It is text only if nothing else types it, so these are applied
+    /// after the whole statement is walked.
+    pub(super) like_subjects: Vec<(i64, String)>,
 }
 
 impl<'a> Analyzer<'a> {
+    /// An analyzer with no parameters, CTEs or overrides yet, numbering the
+    /// `?` placeholders of the statement by `positional_ranks`.
+    pub(super) fn new(catalog: &'a Catalog, positional_ranks: Rc<AHashMap<Span, i64>>) -> Self {
+        Self {
+            catalog,
+            params: Vec::new(),
+            ctes: AHashMap::new(),
+            type_errors: Vec::new(),
+            internal_errors: Vec::new(),
+            nested_errors: Vec::new(),
+            column_errors: RefCell::default(),
+            non_columns: Rc::default(),
+            visible_aliases: Vec::new(),
+            report_operator_mismatch: true,
+            pending_nested: Vec::new(),
+            next_nested_id: 0,
+            resolved_placeholders: AHashMap::new(),
+            positional_ranks,
+            type_overrides: AHashMap::new(),
+            param_type_overrides: AHashMap::new(),
+            outer_scopes: Vec::new(),
+            requires_value: false,
+            filtering_params: AHashSet::new(),
+            param_sql_types: AHashMap::new(),
+            like_subjects: Vec::new(),
+        }
+    }
+
     /// Allocate the next `__nested__{id}` placeholder id and record its
     /// field shape for phase-2 naming to resolve.
     pub(super) fn push_pending_nested(&mut self, fields: Vec<NestedFieldInfo>) -> u32 {

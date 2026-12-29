@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=elixir-jamdb engine=oracle schema=sch2:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.23.0 backend=elixir-jamdb engine=oracle schema=sch3:51c12e41405f20c2 queries=q1:9b9c257a90458ab4 options=opt1:cbf29ce484222325
 defmodule CreateAttachmentRow do
   @moduledoc "Row type for CreateAttachment queries."
 
@@ -241,7 +241,7 @@ def create_user(conn, name, email, active) do
   end
 end
 
-@spec update_user_email(DBConnection.conn(), String.t(), integer()) :: :ok | {:error, term()}
+@spec update_user_email(DBConnection.conn(), String.t() | nil, integer()) :: :ok | {:error, term()}
 def update_user_email(conn, email, id) do
   case DBConnection.execute(conn, %Jamdb.Oracle.Query{statement: "UPDATE users SET email = :1 WHERE id = :2"}, [email, id]) do
     {:ok, _query, _result} -> :ok

@@ -1,4 +1,4 @@
-# scythe:provenance v=0.18.2 backend=python-duckdb engine=duckdb schema=sch2:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325  # noqa: E501
+# scythe:provenance v=0.23.0 backend=python-duckdb engine=duckdb schema=sch3:a58e9693abcdb5e7 queries=q1:3fcd9a387f9d569e options=opt1:cbf29ce484222325  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 from dataclasses import dataclass
@@ -157,7 +157,12 @@ def create_user(
     )
 
 
-def update_user_email(conn: duckdb.DuckDBPyConnection, *, email: str, id: int) -> None:
+def update_user_email(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    email: str | None,
+    id: int,
+) -> None:
     """Execute UpdateUserEmail query."""
     conn.execute(
         """UPDATE users SET email = ? WHERE id = ?""",
