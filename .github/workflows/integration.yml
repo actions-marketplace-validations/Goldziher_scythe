@@ -73,7 +73,7 @@ jobs:
       DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_test
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -373,7 +373,7 @@ jobs:
       MYSQL_URL: mysql://scythe:scythe@127.0.0.1:3306/scythe_test
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -531,7 +531,7 @@ jobs:
       MARIADB_URL: mysql://scythe:scythe@127.0.0.1:3306/scythe_test
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -684,7 +684,7 @@ jobs:
       ORACLE_URL: oracle://scythe:scythe@localhost:1521/XEPDB1
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -833,7 +833,7 @@ jobs:
       MSSQL_URL: "sqlserver://sa:Scythe_Test1@localhost:1433?database=scythe_test"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -998,7 +998,7 @@ jobs:
     # in-memory database.
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -1059,7 +1059,7 @@ jobs:
       DATABASE_PATH: "/tmp/scythe_test.db"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -1218,7 +1218,7 @@ jobs:
       REDSHIFT_URL: "postgres://scythe:scythe@localhost:5432/scythe_redshift_test"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
@@ -1359,7 +1359,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Resolve JVM dependencies through a Maven Central mirror
         run: bash .github/maven-central-mirror/install.sh
 
